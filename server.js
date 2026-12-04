@@ -1,7 +1,7 @@
 // Bulle — serveur de messagerie (Node 18+, aucune dépendance)
 const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto');
 const PORT=process.env.PORT||3000,DB=process.env.DATA_FILE||path.join(__dirname,'data.json'),PUB=path.join(__dirname,'public');
-const DEV=!process.env.TWILIO_SID; // sans Twilio : le code SMS est renvoyé à l'écran (mode test uniquement)
+
 let db={users:{},tokens:{},chats:{},calls:{},statuses:[],otps:{}};
 try{Object.assign(db,JSON.parse(fs.readFileSync(DB)))}catch{}
 let tm;const save=()=>{clearTimeout(tm);tm=setTimeout(()=>fs.writeFile(DB,JSON.stringify(db),()=>{}),300)};
@@ -12,14 +12,18 @@ const E=(s,m)=>Object.assign(new Error(m),{s});
 const pub=(c,full)=>({id:c.id,g:c.g,name:c.name,members:c.members.map(p=>({phone:p,name:(db.users[p]||{}).name||''})),msgs:full?c.msgs.slice(-200):[]});
 const mine=u=>Object.values(db.chats).filter(c=>c.members.includes(u));
 const chatOf=(u,id)=>{const c=db.chats[id];if(!c||!c.members.includes(u))throw E(404,'Discussion introuvable');return c};
-async function sms(ph,code){
-  if(DEV){console.log('[TEST] code SMS pour +'+ph+' :',code);return}
-  try{await fetch(`https://api.twilio.com/2010-04-01/Accounts/${process.env.TWILIO_SID}/Messages.json`,{method:'POST',headers:{Authorization:'Basic '+Buffer.from(process.env.TWILIO_SID+':'+process.env.TWILIO_TOKEN).toString('base64'),'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({To:'+'+ph,From:process.env.TWILIO_FROM,Body:'Bulle : votre code est '+code})})}catch(e){console.error('SMS',e.message)}
+async function infobip(endpoint,body){
+  const base=(process.env.INFOBIP_BASE_URL||'https://pdzzl3.api.infobip.com').replace(/\/$/,'');
+  if(!process.env.INFOBIP_API_KEY||!process.env.INFOBIP_APPLICATION_ID||!process.env.INFOBIP_MESSAGE_ID)throw E(503,'Service SMS non configuré');
+  const r=await fetch(base+endpoint,{method:'POST',headers:{Authorization:'App '+process.env.INFOBIP_API_KEY,'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify(body)});
+  const raw=await r.text();let data={};try{data=JSON.parse(raw)}catch{}
+  if(!r.ok){console.error('Infobip HTTP',r.status);throw E(502,'Envoi ou vérification SMS indisponible')}
+  return data;
 }
 const setCall=(r,s)=>{r.status=s;push(r.from,'calllog',r);push(r.to,'calllog',r);save()};
 const R={
-'POST /api/otp':async b=>{const ph=norm(b.phone);if(ph.length<8||ph.length>15)throw E(400,'Numéro invalide');const o=db.otps[ph];if(o&&Date.now()-o.ts<30000)throw E(429,'Patientez 30 secondes');const code=String(crypto.randomInt(100000,1000000));db.otps[ph]={code,ts:Date.now(),exp:Date.now()+6e5,tries:0};await sms(ph,code);return{ok:1,dev:DEV?code:undefined}},
-'POST /api/verify':async b=>{const ph=norm(b.phone),o=db.otps[ph];if(!o||o.exp<Date.now()||o.tries>=5)throw E(400,'Code expiré, redemandez-en un');if(o.code!==String(b.code).trim()){o.tries++;throw E(400,'Code incorrect')}delete db.otps[ph];db.users[ph]=db.users[ph]||{name:''};const t=crypto.randomBytes(24).toString('hex');db.tokens[t]=ph;save();return{token:t}},
+'POST /api/otp':async b=>{const ph=norm(b.phone);if(ph.length<8||ph.length>15)throw E(400,'Numéro invalide');const o=db.otps[ph];if(o&&Date.now()-o.ts<30000)throw E(429,'Patientez 30 secondes');const data=await infobip('/2fa/2/pin?ncNeeded=false',{applicationId:process.env.INFOBIP_APPLICATION_ID,messageId:process.env.INFOBIP_MESSAGE_ID,to:ph});if(!data.pinId)throw E(502,'Infobip n’a pas confirmé l’envoi du code');db.otps[ph]={pinId:data.pinId,ts:Date.now(),exp:Date.now()+6e5};save();return{ok:1}},
+'POST /api/verify':async b=>{const ph=norm(b.phone),o=db.otps[ph],code=String(b.code||'').trim();if(!o||!o.pinId||o.exp<Date.now())throw E(400,'Code expiré, redemandez-en un');if(!/^\\d{6}$/.test(code))throw E(400,'Entrez le code à 6 chiffres');const data=await infobip('/2fa/2/pin/'+encodeURIComponent(o.pinId)+'/verify',{pin:code});if(data.verified!==true)throw E(400,'Code incorrect ou expiré');delete db.otps[ph];db.users[ph]=db.users[ph]||{name:''};const t=crypto.randomBytes(24).toString('hex');db.tokens[t]=ph;save();return{token:t}},
 'GET /api/config':async()=>({ice:[{urls:'stun:stun.l.google.com:19302'}].concat(process.env.TURN_URL?[{urls:process.env.TURN_URL,username:process.env.TURN_USER,credential:process.env.TURN_PASS}]:[])}),
 'GET /api/state':async(b,u)=>{const cs=mine(u),con=new Set(cs.flatMap(c=>c.members));con.add(u);const day=Date.now()-864e5;return{me:{phone:u,name:db.users[u].name},chats:cs.map(c=>pub(c,1)),calls:Object.values(db.calls).filter(c=>c.from==u||c.to==u).slice(-100),statuses:db.statuses.filter(s=>s.ts>day&&con.has(s.from)).map(s=>({...s,name:db.users[s.from].name||'+'+s.from}))}},
 'POST /api/name':async(b,u)=>{const n=String(b.name||'').trim().slice(0,40);if(!n)throw E(400,'Nom requis');db.users[u].name=n;save();return{ok:1}},
@@ -60,4 +64,4 @@ http.createServer(async(req,res)=>{
   const f=path.join(PUB,url.pathname=='/'?'index.html':decodeURIComponent(url.pathname));
   if(!f.startsWith(PUB)||!fs.existsSync(f)||fs.statSync(f).isDirectory()){res.writeHead(404);return res.end('Not found')}
   res.writeHead(200,{'Content-Type':T[path.extname(f)]||'application/octet-stream','Cache-Control':'no-cache'});fs.createReadStream(f).pipe(res);
-}).listen(PORT,()=>console.log('Bulle sur le port '+PORT+(DEV?' (MODE TEST : codes SMS affichés)':'')));
+}).listen(PORT,()=>console.log('Bulle sur le port '+PORT));
