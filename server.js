@@ -1,45 +1,156 @@
 // Bulle — serveur de messagerie (Node 18+, aucune dépendance)
 const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto');
 const PORT=process.env.PORT||3000,DB=process.env.DATA_FILE||path.join(__dirname,'data.json'),PUB=path.join(__dirname,'public');
-
-let db={users:{},tokens:{},chats:{},calls:{},statuses:[],otps:{}};
+const UP=process.env.UPLOAD_DIR||path.join(path.dirname(DB),'uploads'); // fichiers : mettre sur le même disque persistant que DATA_FILE
+fs.mkdirSync(UP,{recursive:true});fs.readdirSync(UP).filter(x=>x.endsWith('.part')).forEach(x=>fs.unlinkSync(path.join(UP,x)));
+const QUOTA=(+process.env.USER_QUOTA_MB||500)*1048576;
+const SHOW_CODE=process.env.DEV_SHOW_CODE=='1'; // MODE TEST uniquement : affiche le code à l'écran au lieu de l'envoyer
+let db={users:{},tokens:{},chats:{},calls:{},statuses:[],emails:{},comms:{},files:{}};
 try{Object.assign(db,JSON.parse(fs.readFileSync(DB)))}catch{}
-let tm;const save=()=>{clearTimeout(tm);tm=setTimeout(()=>fs.writeFile(DB,JSON.stringify(db),()=>{}),300)};
+let tm,dirty=0;
+const flush=()=>{clearTimeout(tm);dirty=0;try{fs.writeFileSync(DB+'.tmp',JSON.stringify(db));fs.renameSync(DB+'.tmp',DB)}catch(e){console.error('Sauvegarde impossible :',e.message)}}; // écriture atomique
+const save=()=>{if(!dirty)dirty=Date.now();clearTimeout(tm);tm=setTimeout(flush,Date.now()-dirty>2000?0:300)};
+process.on('SIGTERM',()=>{flush();process.exit(0)});process.on('SIGINT',()=>{flush();process.exit(0)}); // rien n'est perdu à l'arrêt ou au redémarrage
+db.secret=db.secret||crypto.randomBytes(32).toString('hex');save();
+const SECRET=process.env.OTP_SECRET||db.secret;
+Object.values(db.chats).forEach(c=>{if(!c.lr){c.lr={};c.members.forEach(p=>c.lr[p]=Date.now())}if(c.g&&!c.admins)c.admins=[c.members[0]]});
+const otps={},hits={}; // codes en mémoire uniquement (jamais écrits sur disque), gardés sous forme hachée
 const clients={};
 const push=(p,ev,d)=>{const s=clients[p];if(!s||!s.size)return false;s.forEach(r=>r.write(`event: ${ev}\ndata: ${JSON.stringify(d)}\n\n`));return true};
 const norm=p=>String(p||'').replace(/\D/g,'');
 const E=(s,m)=>Object.assign(new Error(m),{s});
-const pub=(c,full)=>({id:c.id,g:c.g,name:c.name,members:c.members.map(p=>({phone:p,name:(db.users[p]||{}).name||''})),msgs:full?c.msgs.slice(-200):[]});
+const pub=(c,full,u)=>({id:c.id,g:c.g,name:c.name,ann:!!c.ann,comm:c.comm||'',admins:c.admins||[],lr:(c.lr||{})[u]||0,members:c.members.map(p=>({phone:p,name:(db.users[p]||{}).name||'',photo:(db.users[p]||{}).photo||''})),msgs:full?c.msgs.filter(m=>!(m.h||[]).includes(u)).slice(-200):[]});
 const mine=u=>Object.values(db.chats).filter(c=>c.members.includes(u));
 const chatOf=(u,id)=>{const c=db.chats[id];if(!c||!c.members.includes(u))throw E(404,'Discussion introuvable');return c};
-async function infobip(endpoint,body){
-  const base=(process.env.INFOBIP_BASE_URL||'https://pdzzl3.api.infobip.com').replace(/\/$/,'');
-  if(!process.env.INFOBIP_API_KEY||!process.env.INFOBIP_APPLICATION_ID||!process.env.INFOBIP_MESSAGE_ID)throw E(503,'Service SMS non configuré');
-  const r=await fetch(base+endpoint,{method:'POST',headers:{Authorization:'App '+process.env.INFOBIP_API_KEY,'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify(body)});
-  const raw=await r.text();let data={};try{data=JSON.parse(raw)}catch{}
-  if(!r.ok){console.error('Infobip HTTP',r.status);throw E(502,'Envoi ou vérification SMS indisponible')}
-  return data;
+const rate=(k,n,w)=>{const t=Date.now(),a=hits[k]=(hits[k]||[]).filter(x=>x>t-w);if(a.length>=n)return false;a.push(t);return true};
+const normEmail=e=>{e=String(e||'').trim().toLowerCase();return e.length<=254&&/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e)?e:''};
+const hash=(e,c)=>crypto.createHmac('sha256',SECRET).update(e+':'+c).digest('hex');
+async function mail(to,code){
+  const r=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+process.env.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({from:process.env.MAIL_FROM||'Bulle <onboarding@resend.dev>',to:[to],subject:'Votre code Bulle : '+code,text:`Votre code de confirmation Bulle est ${code}.\nIl expire dans 10 minutes. Si vous n'avez pas demandé ce code, ignorez ce message.`})});
+  if(!r.ok){console.error('Resend',r.status,(await r.text()).slice(0,200));throw E(502,"Impossible d'envoyer l'e-mail, réessayez dans un instant")}
 }
 const setCall=(r,s)=>{r.status=s;push(r.from,'calllog',r);push(r.to,'calllog',r);save()};
+const MB=1048576,LIM={avatar:2*MB,image:10*MB,video:50*MB,voice:10*MB,doc:25*MB};
+const DOCS={pdf:'application/pdf',doc:'application/msword',docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',xls:'application/vnd.ms-excel',xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',ppt:'application/vnd.ms-powerpoint',pptx:'application/vnd.openxmlformats-officedocument.presentationml.presentation',odt:'application/vnd.oasis.opendocument.text',ods:'application/vnd.oasis.opendocument.spreadsheet',odp:'application/vnd.oasis.opendocument.presentation',txt:'text/plain',csv:'text/csv',rtf:'application/rtf'};
+const cleanName=n=>String(n).replace(/[\x00-\x1f\\/:*?"<>|]/g,'_').replace(/^\.+/,'').slice(0,120)||'fichier';
+// contrôle du contenu réel (signature du fichier), indépendamment du nom et du type annoncé
+function sniff(h,kind,name){const at=(i,t)=>h.length>=i+t.length&&h.toString('latin1',i,i+t.length)==t;
+  if(at(0,'MZ')||at(0,'\x7fELF')||at(0,'#!')||at(0,'\xca\xfe\xba\xbe')||at(0,'\xcf\xfa\xed\xfe'))return null;
+  const img=(h[0]==0xff&&h[1]==0xd8&&h[2]==0xff)?['image/jpeg','jpg']:at(0,'\x89PNG\r\n\x1a\n')?['image/png','png']:(at(0,'GIF87a')||at(0,'GIF89a'))?['image/gif','gif']:(at(0,'RIFF')&&at(8,'WEBP'))?['image/webp','webp']:null;
+  const ftyp=at(4,'ftyp'),webm=h[0]==0x1a&&h[1]==0x45&&h[2]==0xdf&&h[3]==0xa3;
+  if(kind=='avatar')return img&&img[0]!='image/gif'?{mime:img[0],ext:img[1]}:null;
+  if(kind=='image')return img?{mime:img[0],ext:img[1]}:null;
+  if(kind=='video'){if(ftyp)return at(8,'qt')?{mime:'video/quicktime',ext:'mov'}:{mime:'video/mp4',ext:'mp4'};if(webm)return{mime:'video/webm',ext:'webm'};return null}
+  if(kind=='voice'){if(webm)return{mime:'audio/webm',ext:'webm'};if(at(0,'OggS'))return{mime:'audio/ogg',ext:'ogg'};if(ftyp)return{mime:'audio/mp4',ext:'m4a'};if(at(0,'RIFF')&&at(8,'WAVE'))return{mime:'audio/wav',ext:'wav'};return null}
+  if(kind=='doc'){const ext=(name.split('.').pop()||'').toLowerCase(),mime=DOCS[ext];if(!mime)return null;
+    const ok=ext=='pdf'?at(0,'%PDF'):['doc','xls','ppt'].includes(ext)?at(0,'\xd0\xcf\x11\xe0'):['docx','xlsx','pptx','odt','ods','odp'].includes(ext)?at(0,'PK\x03\x04'):ext=='rtf'?at(0,'{\\rtf'):!h.includes(0);
+    return ok?{mime,ext}:null}
+  return null}
+const fpath=f=>path.join(UP,f.id+'.'+f.ext);
+function rmFile(id){const f=db.files[id];if(!f)return;fs.unlink(fpath(f),()=>{});delete db.files[id];save()}
+function dropFile(id){for(const c of Object.values(db.chats))if(c.msgs.some(m=>m.file&&m.file.id==id))return;rmFile(id)}
+setInterval(()=>{const now=Date.now(),used=new Set(Object.values(db.users).map(x=>x.photo));Object.values(db.files).forEach(f=>{if(now-f.ts>36e5&&!f.chats.length&&!used.has(f.id))rmFile(f.id)})},18e5).unref();
+async function upload(req,url,u){
+  const kind=url.searchParams.get('kind'),max=LIM[kind];if(!max)throw E(400,'Type de fichier inconnu');
+  const cl=req.headers['content-length'],len=+cl;if(cl===undefined){req.resume();throw E(411,'Taille du fichier manquante')}if(!len){req.resume();throw E(400,'Fichier vide')}
+  if(len>max){req.resume();throw E(413,`Fichier trop volumineux (maximum ${max/MB} Mo)`)}
+  if(!rate('up:'+u,60,36e5)){req.resume();throw E(429,"Trop d'envois, réessayez plus tard")}
+  const used=Object.values(db.files).filter(f=>f.owner==u).reduce((a,f)=>a+f.size,0);if(used+len>QUOTA){req.resume();throw E(413,'Espace de stockage plein : supprimez des fichiers envoyés')}
+  const name=cleanName(decodeURIComponent(url.searchParams.get('name')||'fichier')),id=crypto.randomBytes(16).toString('hex'),tmp=path.join(UP,id+'.part');
+  let n=0,head=Buffer.alloc(0),t;const out=fs.createWriteStream(tmp);
+  try{
+    await new Promise((ok,ko)=>{req.on('data',c=>{n+=c.length;if(head.length<4096)head=Buffer.concat([head,c.subarray(0,4096-head.length)]);if(n>max){ko(E(413,'Fichier trop volumineux'));req.destroy();out.destroy()}});req.on('aborted',()=>ko(E(400,'Envoi interrompu')));req.on('error',ko);out.on('error',ko);out.on('finish',ok);req.pipe(out)});
+    if(!n)throw E(400,'Fichier vide');
+    t=sniff(head,kind,name);
+    if(!t)throw E(415,kind=='doc'?'Type de document non autorisé (PDF, Office, texte, CSV ou RTF uniquement)':"Ce fichier n'est pas "+({avatar:'une image JPEG, PNG ou WebP valide',image:'une image valide',video:'une vidéo MP4, MOV ou WebM valide',voice:'un message vocal valide'}[kind]));
+    fs.renameSync(tmp,path.join(UP,id+'.'+t.ext));
+  }catch(e){fs.unlink(tmp,()=>{});throw e}
+  db.files[id]={id,owner:u,kind,mime:t.mime,ext:t.ext,size:n,name,ts:Date.now(),chats:[]};save();
+  return{id,kind,mime:t.mime,size:n,name}}
+async function serveFile(req,res,url,u){
+  if(!u||!db.users[u])throw E(401,'auth');
+  const id=url.pathname.slice(10),f=/^[a-f0-9]{32}$/.test(id)&&db.files[id];if(!f)throw E(404,'Fichier introuvable');
+  if(f.owner!=u&&f.kind!='avatar'&&!f.chats.some(cid=>db.chats[cid]&&db.chats[cid].members.includes(u)))throw E(404,'Fichier introuvable');
+  let st;try{st=fs.statSync(fpath(f))}catch{throw E(404,'Fichier introuvable')}
+  const size=st.size,rg=/^bytes=(\d*)-(\d*)$/.exec(req.headers.range||'');let a=0,z=size-1,code=200;
+  if(rg&&(rg[1]||rg[2])){a=rg[1]?+rg[1]:Math.max(0,size-+rg[2]);z=rg[1]&&rg[2]?Math.min(+rg[2],size-1):size-1;if(a>z||a>=size){res.writeHead(416,{'Content-Range':'bytes */'+size});return res.end()}code=206}
+  const dl=url.searchParams.get('dl')=='1'||f.kind=='doc';
+  const h={'Content-Type':f.mime,'Content-Length':z-a+1,'Accept-Ranges':'bytes','Cache-Control':'private, max-age=86400','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; sandbox",'Content-Disposition':(dl?'attachment':'inline')+"; filename*=UTF-8''"+encodeURIComponent(f.name)};
+  if(code==206)h['Content-Range']=`bytes ${a}-${z}/${size}`;
+  res.writeHead(code,h);fs.createReadStream(fpath(f),{start:a,end:z}).pipe(res)}
+const commOf=(u,id,adm)=>{const k=db.comms[id];if(!k||!k.members.includes(u))throw E(404,'Communauté introuvable');if(adm&&!k.admins.includes(u))throw E(403,'Réservé aux administrateurs');return k};
+function addMsg(c,u,text,x={}){const t=String(text||'').trim().slice(0,4000);let fl=null;
+  if(x.fileObj)fl=x.fileObj;else if(x.file){const f=db.files[x.file];if(!f||f.owner!=u||f.kind=='avatar')throw E(400,'Fichier introuvable, renvoyez-le');fl={id:f.id,kind:f.kind,mime:f.mime,size:f.size,name:f.name};if(+x.dur>0)fl.dur=Math.min(Math.round(+x.dur),3600)}
+  if(!t&&!fl)throw E(400,'Message vide');
+  if(c.ann&&!(c.admins||[]).includes(u))throw E(403,'Seuls les administrateurs peuvent écrire ici');
+  if(!c.g){const o=c.members.find(p=>p!=u);if(o&&db.users[o]){if((db.users[o].blocked||[]).includes(u))throw E(403,"Vous ne pouvez pas écrire à ce contact");if((db.users[u].blocked||[]).includes(o))throw E(403,'Débloquez ce contact pour lui écrire')}}
+  const m={id:crypto.randomUUID(),from:u,text:t,ts:Date.now(),st:1};if(x.r)m.r=String(x.r).slice(0,200);if(x.fwd)m.fwd=1;if(fl)m.file=fl;
+  let d=false;c.members.forEach(p=>{if(p!=u&&push(p,'msg',{chat:c.id,msg:m}))d=true});if(d)m.st=2;c.msgs.push(m);if(c.msgs.length>2000)c.msgs.shift();c.lr=c.lr||{};c.lr[u]=m.ts;if(fl){const f=db.files[fl.id];if(f&&!f.chats.includes(c.id))f.chats.push(c.id)}save();return m}
 const R={
-'POST /api/otp':async b=>{const ph=norm(b.phone);if(ph.length<8||ph.length>15)throw E(400,'Numéro invalide');const o=db.otps[ph];if(o&&Date.now()-o.ts<30000)throw E(429,'Patientez 30 secondes');const data=await infobip('/2fa/2/pin?ncNeeded=false',{applicationId:process.env.INFOBIP_APPLICATION_ID,messageId:process.env.INFOBIP_MESSAGE_ID,to:ph});if(!data.pinId)throw E(502,'Infobip n’a pas confirmé l’envoi du code');db.otps[ph]={pinId:data.pinId,ts:Date.now(),exp:Date.now()+6e5};save();return{ok:1}},
-'POST /api/verify':async b=>{const ph=norm(b.phone),o=db.otps[ph],code=String(b.code||'').trim();if(!o||!o.pinId||o.exp<Date.now())throw E(400,'Code expiré, redemandez-en un');if(!/^\\d{6}$/.test(code))throw E(400,'Entrez le code à 6 chiffres');const data=await infobip('/2fa/2/pin/'+encodeURIComponent(o.pinId)+'/verify',{pin:code});if(data.verified!==true)throw E(400,'Code incorrect ou expiré');delete db.otps[ph];db.users[ph]=db.users[ph]||{name:''};const t=crypto.randomBytes(24).toString('hex');db.tokens[t]=ph;save();return{token:t}},
+'POST /api/otp':async(b,u,req)=>{const em=normEmail(b.email);if(!em)throw E(400,'Adresse e-mail invalide');
+  if(!process.env.RESEND_API_KEY&&!SHOW_CODE)throw E(503,"L'envoi d'e-mails n'est pas encore configuré");
+  const ip=String(req.headers['x-forwarded-for']||req.socket.remoteAddress||'').split(',')[0].trim();
+  const o=otps[em];if(o&&Date.now()-o.ts<60000)throw E(429,'Patientez 60 secondes avant de redemander un code');
+  if(!rate('ip:'+ip,20,36e5)||!rate('em:'+em,5,36e5))throw E(429,'Trop de demandes, réessayez plus tard');
+  const code=String(crypto.randomInt(100000,1000000));otps[em]={h:hash(em,code),ts:Date.now(),exp:Date.now()+6e5,tries:0};
+  if(!process.env.RESEND_API_KEY){console.log('[TEST] code pour',em,':',code);return{ok:1,dev:code}}
+  try{await mail(em,code)}catch(e){delete otps[em];throw e}return{ok:1}},
+'POST /api/verify':async(b,u)=>{const em=normEmail(b.email),o=otps[em],code=String(b.code||'').trim();
+  if(!em||!o||o.exp<Date.now()||o.tries>=5){delete otps[em];throw E(400,"Code expiré ou trop d'essais, redemandez un code")}
+  if(!/^\d{6}$/.test(code)||!crypto.timingSafeEqual(Buffer.from(o.h),Buffer.from(hash(em,code)))){o.tries++;throw E(400,'Code incorrect')}
+  delete otps[em];
+  if(b.link){if(!db.users[u]||db.users[u].email||db.emails[em])throw E(409,'Cet e-mail est déjà utilisé ou votre compte en a déjà un');db.users[u].email=em;db.emails[em]=u;save();return{ok:1}}
+  const t=crypto.randomBytes(24).toString('hex'),ph=db.emails[em];db.tokens[t]=ph||'e:'+em;save();return{token:t,needsPhone:!ph}},
+'POST /api/phone':async(b,u)=>{if(!String(u).startsWith('e:'))throw E(401,'auth');const raw=String(b.phone||'').trim(),ph=norm(raw),em=u.slice(2);
+  if(!raw.startsWith('+')||ph.length<8||ph.length>15)throw E(400,"Numéro invalide : saisissez-le avec l'indicatif du pays, ex. +221770000000");
+  if(db.users[ph]||db.emails[em])throw E(409,'Ce numéro est déjà associé à un compte');
+  db.users[ph]={name:'',email:em};db.emails[em]=ph;for(const k in db.tokens)if(db.tokens[k]===u)db.tokens[k]=ph;save();return{ok:1}},
 'GET /api/config':async()=>({ice:[{urls:'stun:stun.l.google.com:19302'}].concat(process.env.TURN_URL?[{urls:process.env.TURN_URL,username:process.env.TURN_USER,credential:process.env.TURN_PASS}]:[])}),
-'GET /api/state':async(b,u)=>{const cs=mine(u),con=new Set(cs.flatMap(c=>c.members));con.add(u);const day=Date.now()-864e5;return{me:{phone:u,name:db.users[u].name},chats:cs.map(c=>pub(c,1)),calls:Object.values(db.calls).filter(c=>c.from==u||c.to==u).slice(-100),statuses:db.statuses.filter(s=>s.ts>day&&con.has(s.from)).map(s=>({...s,name:db.users[s.from].name||'+'+s.from}))}},
+'GET /api/state':async(b,u)=>{const cs=mine(u),con=new Set(cs.flatMap(c=>c.members)),me=db.users[u],nmf=p=>(db.users[p]||{}).name||'';con.add(u);const day=Date.now()-864e5;
+  return{me:{phone:u,name:me.name,email:me.email||'',about:me.about||'',photo:me.photo||'',fav:me.fav||[],rcpt:me.rcpt!==false,blocked:(me.blocked||[]).map(p=>({phone:p,name:nmf(p)}))},chats:cs.map(c=>pub(c,1,u)),calls:Object.values(db.calls).filter(c=>c.from==u||c.to==u).slice(-100),
+  statuses:db.statuses.filter(s=>s.ts>day&&con.has(s.from)&&!((db.users[s.from]||{}).blocked||[]).includes(u)).map(s=>({id:s.id,from:s.from,text:s.text,ts:s.ts,name:nmf(s.from)||'+'+s.from,seen:(s.v||[]).includes(u),views:s.from==u?(s.v||[]).map(p=>({phone:p,name:nmf(p)})):undefined})),
+  comms:Object.values(db.comms).filter(k=>k.members.includes(u)).map(k=>({id:k.id,name:k.name,desc:k.desc,admins:k.admins,ann:k.ann,members:k.members.map(p=>({phone:p,name:nmf(p)})),groups:k.groups.map(g=>({id:g,name:(db.chats[g]||{}).name,member:!!(db.chats[g]&&db.chats[g].members.includes(u))}))}))}},
 'POST /api/name':async(b,u)=>{const n=String(b.name||'').trim().slice(0,40);if(!n)throw E(400,'Nom requis');db.users[u].name=n;save();return{ok:1}},
-'POST /api/chat':async(b,u)=>{const ph=norm(b.phone);if(ph==u||!db.users[ph])throw E(404,"Ce numéro n'est pas inscrit sur Bulle");const id=[u,ph].sort().join('|');let c=db.chats[id];if(!c){c=db.chats[id]={id,g:false,members:[u,ph],msgs:[]};save();push(ph,'chat',pub(c,1))}return pub(c,1)},
-'POST /api/group':async(b,u)=>{const name=String(b.name||'').trim().slice(0,40);if(!name)throw E(400,'Nom requis');const m=[...new Set([u,...(b.phones||[]).map(norm).filter(p=>db.users[p])])];if(m.length<2)throw E(400,'Ajoutez au moins un membre inscrit');const id='g'+crypto.randomBytes(6).toString('hex');const c=db.chats[id]={id,g:true,name,members:m,msgs:[]};save();m.forEach(p=>p!=u&&push(p,'chat',pub(c,1)));return pub(c,1)},
-'POST /api/msg':async(b,u)=>{const c=chatOf(u,b.chat),t=String(b.text||'').trim().slice(0,4000);if(!t)throw E(400,'Message vide');const m={id:crypto.randomUUID(),from:u,text:t,ts:Date.now(),st:1};if(b.r)m.r=String(b.r).slice(0,200);let d=false;c.members.forEach(p=>{if(p!=u&&push(p,'msg',{chat:c.id,msg:m}))d=true});if(d)m.st=2;c.msgs.push(m);if(c.msgs.length>2000)c.msgs.shift();save();return m},
-'POST /api/read':async(b,u)=>{const c=chatOf(u,b.chat);c.msgs.forEach(m=>{if(m.from!=u&&m.st<3)m.st=3});save();c.members.forEach(p=>p!=u&&push(p,'st',{chat:c.id,st:3}));return{ok:1}},
-'POST /api/del':async(b,u)=>{const c=chatOf(u,b.chat),i=c.msgs.findIndex(m=>m.id==b.id&&m.from==u);if(i<0)throw E(404,'Message introuvable');c.msgs.splice(i,1);save();c.members.forEach(p=>p!=u&&push(p,'del',{chat:c.id,id:b.id}));return{ok:1}},
+'POST /api/chat':async(b,u)=>{const ph=norm(b.phone);if(ph==u||!db.users[ph])throw E(404,"Ce numéro n'est pas inscrit sur Bulle");const id=[u,ph].sort().join('|');let c=db.chats[id];if(!c){c=db.chats[id]={id,g:false,members:[u,ph],msgs:[]};save();push(ph,'chat',pub(c,1,ph))}return pub(c,1,u)},
+'POST /api/group':async(b,u)=>{const name=String(b.name||'').trim().slice(0,40);if(!name)throw E(400,'Nom requis');const m=[...new Set([u,...(b.phones||[]).map(norm).filter(p=>db.users[p])])];if(m.length<2)throw E(400,'Ajoutez au moins un membre inscrit');const id='g'+crypto.randomBytes(6).toString('hex');const c=db.chats[id]={id,g:true,name,members:m,admins:[u],lr:{},msgs:[]};save();m.forEach(p=>p!=u&&push(p,'chat',pub(c,1,p)));return pub(c,1,u)},
+'POST /api/msg':async(b,u)=>addMsg(chatOf(u,b.chat),u,b.text,{r:b.r,file:b.file,dur:b.dur}),
+'POST /api/read':async(b,u)=>{const c=chatOf(u,b.chat);c.lr=c.lr||{};c.lr[u]=Date.now();if(db.users[u].rcpt!==false){c.msgs.forEach(m=>{if(m.from!=u&&m.st<3)m.st=3});c.members.forEach(p=>p!=u&&push(p,'st',{chat:c.id,st:3}))}save();return{ok:1}},
+'POST /api/del':async(b,u)=>{const c=chatOf(u,b.chat),m=c.msgs.find(x=>x.id==b.id);if(!m)throw E(404,'Message introuvable');
+  if(b.all){if(m.from!=u)throw E(403,'Vous ne pouvez supprimer pour tous que vos propres messages');c.msgs.splice(c.msgs.indexOf(m),1);if(m.file)dropFile(m.file.id);c.members.forEach(p=>p!=u&&push(p,'del',{chat:c.id,id:m.id}))}else{(m.h=m.h||[]).push(u)}save();return{ok:1}},
 'POST /api/status':async(b,u)=>{const t=String(b.text||'').trim().slice(0,200);if(!t)throw E(400,'Statut vide');db.statuses=db.statuses.filter(s=>s.ts>Date.now()-864e5);db.statuses.push({id:crypto.randomUUID(),from:u,text:t,ts:Date.now()});save();return{ok:1}},
 'POST /api/call':async(b,u)=>{
-  if(b.type=='offer'){const to=norm(b.to);if(to==u||!db.users[to])throw E(404,'Contact introuvable');const id=crypto.randomUUID(),r=db.calls[id]={id,from:u,to,video:!!b.video,ts:Date.now(),status:'ringing'};const on=push(to,'call',{type:'offer',callId:id,from:u,video:r.video,data:b.data});if(!on)setCall(r,'missed');else save();return{callId:id,offline:!on}}
+  if(b.type=='offer'){const to=norm(b.to);if(to==u||!db.users[to])throw E(404,'Contact introuvable');if((db.users[to].blocked||[]).includes(u)||(db.users[u].blocked||[]).includes(to))throw E(403,'Appel impossible avec ce contact');const id=crypto.randomUUID(),r=db.calls[id]={id,from:u,to,video:!!b.video,ts:Date.now(),status:'ringing'};const on=push(to,'call',{type:'offer',callId:id,from:u,video:r.video,data:b.data});if(!on)setCall(r,'missed');else save();return{callId:id,offline:!on}}
   const r=db.calls[b.callId];if(!r||(r.from!=u&&r.to!=u))throw E(404,'Appel introuvable');const o=r.from==u?r.to:r.from;
   if(b.type=='answer'){r.start=Date.now();setCall(r,'answered');push(o,'call',{type:'answer',callId:r.id,data:b.data})}
   else if(b.type=='ice')push(o,'call',{type:'ice',callId:r.id,data:b.data});
   else if(b.type=='reject'||b.type=='end'){if(r.status=='ringing')setCall(r,r.from==u?'missed':'rejected');else if(r.start&&!r.dur){r.dur=Math.round((Date.now()-r.start)/1000);save()}push(o,'call',{type:'end',callId:r.id})}
-  return{ok:1}}
+  return{ok:1}},
+'POST /api/fav':async(b,u)=>{chatOf(u,b.chat);const me=db.users[u];me.fav=(me.fav||[]).filter(x=>x!=b.chat);if(b.on)me.fav.push(b.chat);save();return{ok:1}},
+'POST /api/profile':async(b,u)=>{const me=db.users[u];if(b.name!==undefined)me.name=String(b.name).trim().slice(0,40);if(b.about!==undefined)me.about=String(b.about).trim().slice(0,140);if(b.rcpt!==undefined)me.rcpt=!!b.rcpt;
+  if(b.photo!==undefined){const old=me.photo;if(b.photo){const f=db.files[b.photo];if(!f||f.owner!=u||f.kind!='avatar')throw E(400,'Photo introuvable, renvoyez-la');me.photo=f.id}else me.photo='';if(old&&old!=me.photo)rmFile(old)}
+  save();if(b.photo!==undefined||b.name!==undefined)new Set(mine(u).flatMap(c=>c.members)).forEach(p=>p!=u&&push(p,'sync',{}));return{ok:1}},
+'POST /api/block':async(b,u)=>{const p=norm(b.phone),me=db.users[u];if(p==u||!db.users[p])throw E(404,'Contact introuvable');me.blocked=(me.blocked||[]).filter(x=>x!=p);if(b.on)me.blocked.push(p);save();return{ok:1}},
+'GET /api/search':async(b,u)=>{const q=String(b.q||'').trim().toLowerCase();if(q.length<2)return{msgs:[]};const out=[];for(const c of mine(u))for(const m of c.msgs)if(!(m.h||[]).includes(u)&&m.text.toLowerCase().includes(q))out.push({chat:c.id,id:m.id,text:m.text,ts:m.ts,from:m.from});return{msgs:out.sort((a,b)=>b.ts-a.ts).slice(0,50)}},
+'POST /api/edit':async(b,u)=>{const c=chatOf(u,b.chat),m=c.msgs.find(x=>x.id==b.id&&x.from==u);if(!m)throw E(404,'Message introuvable');if(Date.now()-m.ts>9e5)throw E(403,'Un message ne peut être modifié que pendant 15 minutes');const t=String(b.text||'').trim().slice(0,4000);if(!t)throw E(400,'Message vide');m.text=t;m.ed=1;save();c.members.forEach(p=>p!=u&&push(p,'edit',{chat:c.id,id:m.id,text:t}));return m},
+'POST /api/react':async(b,u)=>{const c=chatOf(u,b.chat),m=c.msgs.find(x=>x.id==b.id);if(!m)throw E(404,'Message introuvable');m.rx=m.rx||{};const e=String(b.emoji||'').slice(0,8);if(!e||m.rx[u]==e)delete m.rx[u];else m.rx[u]=e;save();c.members.forEach(p=>p!=u&&push(p,'react',{chat:c.id,id:m.id,rx:m.rx}));return{rx:m.rx}},
+'POST /api/forward':async(b,u)=>{const src=chatOf(u,b.from),m=src.msgs.find(x=>x.id==b.id);if(!m)throw E(404,'Message introuvable');if(m.file&&!db.files[m.file.id])throw E(410,'Ce fichier a été supprimé');return addMsg(chatOf(u,b.to),u,m.text,{fwd:1,fileObj:m.file||null})},
+'POST /api/group/update':async(b,u)=>{const c=chatOf(u,b.chat);if(!c.g)throw E(400,"Ce n'est pas un groupe");c.admins=c.admins||[c.members[0]];const old=[...c.members];
+  if(b.leave){c.members=c.members.filter(p=>p!=u);c.admins=c.admins.filter(p=>p!=u);if(c.members.length&&!c.admins.length)c.admins=[c.members[0]];if(!c.members.length)delete db.chats[c.id]}
+  else{if(!c.admins.includes(u))throw E(403,'Réservé aux administrateurs');if(c.ann)throw E(400,'Gérez ce groupe depuis la communauté');
+    if(b.name){const n=String(b.name).trim().slice(0,40);if(n)c.name=n}
+    (b.add||[]).map(norm).filter(p=>db.users[p]&&!c.members.includes(p)).forEach(p=>c.members.push(p));
+    if(b.remove){const p=norm(b.remove);if(p==u)throw E(400,'Utilisez « Quitter le groupe »');c.members=c.members.filter(x=>x!=p);c.admins=c.admins.filter(x=>x!=p)}
+    if(b.admin){const p=norm(b.admin);if(c.members.includes(p)&&!c.admins.includes(p))c.admins.push(p)}}
+  save();new Set([...old,...c.members]).forEach(p=>p!=u&&push(p,'sync',{}));return{ok:1}},
+'POST /api/comm':async(b,u)=>{const name=String(b.name||'').trim().slice(0,40);if(!name)throw E(400,'Nom requis');const id='k'+crypto.randomBytes(6).toString('hex'),an='g'+crypto.randomBytes(6).toString('hex');db.chats[an]={id:an,g:true,name:name+' · Annonces',members:[u],admins:[u],ann:1,comm:id,lr:{},msgs:[]};db.comms[id]={id,name,desc:String(b.desc||'').slice(0,200),admins:[u],members:[u],groups:[],ann:an};save();return{id}},
+'POST /api/comm/add':async(b,u)=>{const k=commOf(u,b.comm,1),ph=(b.phones||[]).map(norm).filter(p=>db.users[p]&&!k.members.includes(p));ph.forEach(p=>{k.members.push(p);db.chats[k.ann].members.push(p)});save();ph.forEach(p=>push(p,'sync',{}));return{added:ph.length}},
+'POST /api/comm/link':async(b,u)=>{const k=commOf(u,b.comm,1),c=chatOf(u,b.chat);if(!c.g||c.ann||c.comm)throw E(400,'Ce groupe ne peut pas être lié');if(!(c.admins||[]).includes(u))throw E(403,'Vous devez administrer ce groupe');c.comm=k.id;k.groups.push(c.id);save();k.members.forEach(p=>p!=u&&push(p,'sync',{}));return{ok:1}},
+'POST /api/comm/join':async(b,u)=>{const k=commOf(u,b.comm),c=db.chats[b.chat];if(!c||!k.groups.includes(c.id))throw E(404,'Groupe introuvable');if(!c.members.includes(u))c.members.push(u);save();c.members.forEach(p=>p!=u&&push(p,'sync',{}));return{ok:1}},
+'POST /api/comm/leave':async(b,u)=>{const k=commOf(u,b.comm);k.members=k.members.filter(p=>p!=u);k.admins=k.admins.filter(p=>p!=u);[k.ann,...k.groups].forEach(id=>{const c=db.chats[id];if(c){c.members=c.members.filter(p=>p!=u);c.admins=(c.admins||[]).filter(p=>p!=u)}});
+  if(!k.members.length){delete db.chats[k.ann];delete db.comms[k.id]}else if(!k.admins.length){k.admins=[k.members[0]];db.chats[k.ann].admins=[k.members[0]]}
+  save();k.members.forEach(p=>push(p,'sync',{}));return{ok:1}},
+'POST /api/status/view':async(b,u)=>{const s=db.statuses.find(x=>x.id==b.id);if(!s)throw E(404,'Statut introuvable');if(s.from!=u){s.v=s.v||[];if(!s.v.includes(u)){s.v.push(u);save()}}return{ok:1}},
+'POST /api/status/del':async(b,u)=>{const i=db.statuses.findIndex(x=>x.id==b.id&&x.from==u);if(i<0)throw E(404,'Statut introuvable');db.statuses.splice(i,1);save();return{ok:1}},
 };
 const T={'.html':'text/html;charset=utf-8','.js':'text/javascript','.json':'application/json','.svg':'image/svg+xml','.png':'image/png'};
 http.createServer(async(req,res)=>{
@@ -47,6 +158,8 @@ http.createServer(async(req,res)=>{
   if(url.pathname.startsWith('/api/')){
     try{
       const tok=(req.headers.authorization||'').slice(7)||url.searchParams.get('token'),u=db.tokens[tok];
+      if(url.pathname.startsWith('/api/file/'))return await serveFile(req,res,url,u);
+      if(key=='POST /api/upload'){if(!u||!db.users[u])throw E(401,'auth');const out=await upload(req,url,u);res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify(out))}
       if(key=='GET /api/events'){
         if(!u||!db.users[u])throw E(401,'auth');
         res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache',Connection:'keep-alive','X-Accel-Buffering':'no'});res.write('retry: 3000\n\n');
@@ -54,14 +167,14 @@ http.createServer(async(req,res)=>{
         mine(u).forEach(c=>c.msgs.forEach(m=>{if(m.from!=u&&m.st==1){m.st=2;push(m.from,'st',{chat:c.id,id:m.id,st:2})}}));save();
         const hb=setInterval(()=>res.write(': hb\n\n'),25000);req.on('close',()=>{clearInterval(hb);clients[u].delete(res)});return}
       const h=R[key];if(!h)throw E(404,'Introuvable');
-      const open=key=='POST /api/otp'||key=='POST /api/verify'||key=='GET /api/config';
+      const open=key=='POST /api/otp'||key=='POST /api/verify'||key=='POST /api/phone'||key=='GET /api/config';
       if(!open&&(!u||!db.users[u]))throw E(401,'auth');
       let b=Object.fromEntries(url.searchParams);
       if(req.method=='POST'){let s='';for await(const c of req)if((s+=c).length>1e6)throw E(413,'Trop gros');b=s?JSON.parse(s):{}}
-      const out=await h(b,u);res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(out));
+      const out=await h(b,u,req);res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(out));
     }catch(e){res.writeHead(e.s||500,{'Content-Type':'application/json'});res.end(JSON.stringify({error:e.s?e.message:'Erreur serveur'}));if(!e.s)console.error(e)}
     return}
   const f=path.join(PUB,url.pathname=='/'?'index.html':decodeURIComponent(url.pathname));
   if(!f.startsWith(PUB)||!fs.existsSync(f)||fs.statSync(f).isDirectory()){res.writeHead(404);return res.end('Not found')}
   res.writeHead(200,{'Content-Type':T[path.extname(f)]||'application/octet-stream','Cache-Control':'no-cache'});fs.createReadStream(f).pipe(res);
-}).listen(PORT,()=>console.log('Bulle sur le port '+PORT));
+}).listen(PORT,()=>console.log('Bulle sur le port '+PORT+(SHOW_CODE&&!process.env.RESEND_API_KEY?' (MODE TEST : codes affichés à l\'écran)':'')));
