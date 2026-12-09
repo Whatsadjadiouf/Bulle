@@ -1,5 +1,9 @@
 # Bulle — messagerie (serveur + application installable)
 
+> **Production : Supabase.** La base et les fichiers sont dans Supabase (voir `SUPABASE.md`) : variables `NODE_ENV=production`,
+> `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`. Sans elles, le serveur refuse de démarrer en production.
+> `DATA_FILE` et `UPLOAD_DIR` ne servent plus qu'en développement local.
+
 Aucune dépendance : seulement Node.js 18 ou plus. Commande de démarrage : `npm start` (ou `node server.js`).
 
 ## Déploiement (ex. Render, Railway, VPS)

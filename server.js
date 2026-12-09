@@ -1,19 +1,67 @@
 // Bulle — serveur de messagerie (Node 18+, aucune dépendance)
 const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto');
 const PORT=process.env.PORT||3000,DB=process.env.DATA_FILE||path.join(__dirname,'data.json'),PUB=path.join(__dirname,'public');
-const UP=process.env.UPLOAD_DIR||path.join(path.dirname(DB),'uploads'); // fichiers : mettre sur le même disque persistant que DATA_FILE
-fs.mkdirSync(UP,{recursive:true});fs.readdirSync(UP).filter(x=>x.endsWith('.part')).forEach(x=>fs.unlinkSync(path.join(UP,x)));
+const {Readable,Transform}=require('stream');
+// ---- Configuration du stockage ----
+// Production (NODE_ENV=production ou Render) : Supabase obligatoire, aucun fichier écrit sur le disque.
+// Développement : sans Supabase, repli sur des fichiers locaux ; avec Supabase, copie de secours locale de la base.
+const PROD=process.env.NODE_ENV==='production'||!!process.env.RENDER;
+const SB_URL=String(process.env.SUPABASE_URL||'').trim().replace(/\/+$/,''),SB_KEY=String(process.env.SUPABASE_SERVICE_ROLE_KEY||'').trim(),BUCKET=process.env.SUPABASE_BUCKET||'bulle-files';
+const USE_SB=!!(SB_URL&&SB_KEY);
+const redact=t=>SB_KEY?String(t).split(SB_KEY).join('***'):String(t); // la clé n'apparaît jamais dans les journaux
+const fatal=m=>{console.error('\n[BULLE] ERREUR DE CONFIGURATION : '+m+'\n');process.exit(1)};
+if(!!SB_URL!==!!SB_KEY)fatal('SUPABASE_URL et SUPABASE_SERVICE_ROLE_KEY doivent être définies ensemble (une seule des deux est présente).');
+if(PROD&&!USE_SB)fatal("SUPABASE_URL et SUPABASE_SERVICE_ROLE_KEY sont obligatoires en production : le disque de Render n'est pas persistant. Ajoutez-les dans Render > Environment.");
+if(USE_SB&&!/^https:\/\//i.test(SB_URL)&&process.env.SUPABASE_ALLOW_INSECURE_HTTP!=='1')fatal("SUPABASE_URL doit commencer par https://");
+const UP=process.env.UPLOAD_DIR||path.join(path.dirname(DB),'uploads'); // utilisé uniquement en développement sans Supabase
+if(!USE_SB){fs.mkdirSync(UP,{recursive:true});fs.readdirSync(UP).filter(x=>x.endsWith('.part')).forEach(x=>fs.unlinkSync(path.join(UP,x)))}
 const QUOTA=(+process.env.USER_QUOTA_MB||500)*1048576;
 const SHOW_CODE=process.env.DEV_SHOW_CODE=='1'; // MODE TEST uniquement : affiche le code à l'écran au lieu de l'envoyer
-let db={users:{},tokens:{},chats:{},calls:{},statuses:[],emails:{},comms:{},files:{}};
-try{Object.assign(db,JSON.parse(fs.readFileSync(DB)))}catch{}
-let tm,dirty=0;
-const flush=()=>{clearTimeout(tm);dirty=0;try{fs.writeFileSync(DB+'.tmp',JSON.stringify(db));fs.renameSync(DB+'.tmp',DB)}catch(e){console.error('Sauvegarde impossible :',e.message)}}; // écriture atomique
-const save=()=>{if(!dirty)dirty=Date.now();clearTimeout(tm);tm=setTimeout(flush,Date.now()-dirty>2000?0:300)};
-process.on('SIGTERM',()=>{flush();process.exit(0)});process.on('SIGINT',()=>{flush();process.exit(0)}); // rien n'est perdu à l'arrêt ou au redémarrage
-db.secret=db.secret||crypto.randomBytes(32).toString('hex');save();
-const SECRET=process.env.OTP_SECRET||db.secret;
-Object.values(db.chats).forEach(c=>{if(!c.lr){c.lr={};c.members.forEach(p=>c.lr[p]=Date.now())}if(c.g&&!c.admins)c.admins=[c.members[0]]});
+let db={users:{},tokens:{},chats:{},calls:{},statuses:[],emails:{},comms:{},files:{},trash:[]};
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// ---- Client Supabase (fetch natif de Node.js, aucune dépendance) ----
+async function sb(pth,o={}){const ctl=o.ctl||new AbortController(),to=setTimeout(()=>ctl.abort(),o.timeout||30000);
+  try{return await fetch(SB_URL+pth,{method:o.method,body:o.body,signal:ctl.signal,headers:{apikey:SB_KEY,...o.headers}})}
+  catch(e){throw new Error(redact(e.name=='AbortError'?'délai dépassé':e.message+(e.cause?' ('+(e.cause.code||e.cause.message)+')':'')))}
+  finally{clearTimeout(to)}}
+async function loadState(){
+  const r=await sb('/rest/v1/bulle_state?id=eq.main&select=data');
+  if(!r.ok)throw new Error(`Supabase a répondu HTTP ${r.status} à la lecture de public.bulle_state : ${redact((await r.text()).slice(0,200))}`);
+  const rows=await r.json();
+  if(!Array.isArray(rows)||!rows.length)throw new Error("La ligne id='main' est introuvable dans public.bulle_state. Créez-la avec : insert into public.bulle_state (id, data) values ('main', '{}'::jsonb);");
+  const d=rows[0].data;
+  if(!d||typeof d!=='object'||Array.isArray(d))throw new Error("La colonne data de la ligne 'main' n'est pas un objet JSON.");
+  if(d.initialized===true){
+    if(!d.users||typeof d.users!=='object'||Array.isArray(d.users))throw new Error("État Supabase initialisé mais invalide.");
+    Object.assign(db,d);return;
+  }
+  if(Object.keys(d).length===0&&process.env.SUPABASE_INIT_EMPTY==='1'){
+    db.initialized=true;
+    console.log('[Supabase] Première initialisation volontaire de la base vide.');
+    return;
+  }
+  throw new Error("Base Supabase non initialisée ou invalide. Pour une première installation volontaire, utilisez SUPABASE_INIT_EMPTY=1 uniquement après vérification de la base vide.");
+} // les propriétés par défaut manquantes sont conservées, toutes les propriétés chargées aussi
+async function persist(body){
+  if(!PROD){try{fs.writeFileSync(DB+'.tmp',body);fs.renameSync(DB+'.tmp',DB)}catch(e){console.error('[copie locale] impossible :',e.message)}} // secours : développement uniquement
+  if(!USE_SB)return;
+  const r=await sb('/rest/v1/bulle_state?on_conflict=id',{method:'POST',headers:{'Content-Type':'application/json',Prefer:'resolution=merge-duplicates,return=minimal'},body:'{"id":"main","data":'+body+'}',timeout:60000});
+  if(!r.ok)throw new Error(`Supabase HTTP ${r.status} : ${redact((await r.text()).slice(0,200))}`)}
+// Sauvegardes sérialisées : une seule écriture à la fois, toujours avec l'état le plus récent (aucune écriture concurrente, aucune perte)
+let loaded=false,dirty=false,timer=null,writing=null,firstDirty=0,fails=0;
+function save(){if(!loaded)return;dirty=true;if(!firstDirty)firstDirty=Date.now();if(writing)return;clearTimeout(timer);timer=setTimeout(pump,Date.now()-firstDirty>2000?0:250)}
+function pump(){if(writing)return writing;
+  writing=(async()=>{try{while(dirty){dirty=false;firstDirty=0;
+    try{await persist(JSON.stringify(db));if(fails){console.log('[sauvegarde] rétablie');fails=0}}
+    catch(e){dirty=true;fails++;console.error(`[sauvegarde] ÉCHEC n°${fails} : ${redact(e.message)} — nouvel essai dans 3 s`);await sleep(3000)}}}finally{writing=null}})();return writing}
+async function flushNow(max=8000){clearTimeout(timer);const t=Date.now();while(loaded&&(dirty||writing)&&Date.now()-t<max)await Promise.race([writing||pump(),sleep(max)]);return !dirty}
+let stopping=false;
+const stop=async sg=>{if(stopping)return;stopping=true;console.log(`[arrêt] ${sg} : sauvegarde finale…`);const ok=await flushNow();if(!ok)console.error('[arrêt] ATTENTION : les dernières modifications ne sont pas sauvegardées');process.exit(ok?0:1)};
+process.on('SIGTERM',()=>stop('SIGTERM'));process.on('SIGINT',()=>stop('SIGINT'));
+let SECRET;
+function afterLoad(){
+  db.secret=db.secret||crypto.randomBytes(32).toString('hex');SECRET=process.env.OTP_SECRET||db.secret;db.trash=db.trash||[];
+  Object.values(db.chats).forEach(c=>{if(!c.lr){c.lr={};c.members.forEach(p=>c.lr[p]=Date.now())}if(c.g&&!c.admins)c.admins=[c.members[0]]});save()}
 const otps={},hits={}; // codes en mémoire uniquement (jamais écrits sur disque), gardés sous forme hachée
 const clients={};
 const push=(p,ev,d)=>{const s=clients[p];if(!s||!s.size)return false;s.forEach(r=>r.write(`event: ${ev}\ndata: ${JSON.stringify(d)}\n\n`));return true};
@@ -46,8 +94,30 @@ function sniff(h,kind,name){const at=(i,t)=>h.length>=i+t.length&&h.toString('la
     const ok=ext=='pdf'?at(0,'%PDF'):['doc','xls','ppt'].includes(ext)?at(0,'\xd0\xcf\x11\xe0'):['docx','xlsx','pptx','odt','ods','odp'].includes(ext)?at(0,'PK\x03\x04'):ext=='rtf'?at(0,'{\\rtf'):!h.includes(0);
     return ok?{mime,ext}:null}
   return null}
-const fpath=f=>path.join(UP,f.id+'.'+f.ext);
-function rmFile(id){const f=db.files[id];if(!f)return;fs.unlink(fpath(f),()=>{});delete db.files[id];save()}
+const objName=f=>f.id+'.'+f.ext; // même identifiant que dans db.files
+const parseRange=(h,size)=>{const m=/^bytes=(\d*)-(\d*)$/.exec(h||'');if(!m||(!m[1]&&!m[2]))return null;const a=m[1]?+m[1]:Math.max(0,size-+m[2]),z=m[1]&&m[2]?Math.min(+m[2],size-1):size-1;return(a>z||a>=size)?{bad:1}:{a,z}};
+const slicer=(a,z)=>{let pos=0;return new Transform({transform(c,_,cb){const st=pos;pos+=c.length;if(pos<=a||st>z)return cb();cb(null,c.subarray(Math.max(a-st,0),Math.min(z+1-st,c.length)))}})};
+const sbErr=async(r)=>new Error(`Supabase Storage HTTP ${r.status} : ${redact((await r.text().catch(()=>'')).slice(0,200))}`);
+const store=USE_SB?{
+  async put(name,buf,mime){const r=await sb(`/storage/v1/object/${BUCKET}/${encodeURIComponent(name)}`,{method:'POST',headers:{'Content-Type':mime,'x-upsert':'false'},body:buf,timeout:120000});if(!r.ok)throw await sbErr(r);await r.arrayBuffer().catch(()=>{})},
+  async del(name){const r=await sb(`/storage/v1/object/${BUCKET}/${encodeURIComponent(name)}`,{method:'DELETE'});if(!r.ok&&r.status!=404)throw await sbErr(r);await r.arrayBuffer().catch(()=>{})},
+  async read(f,range){const rg=parseRange(range,f.size);if(rg&&rg.bad)return{code:416};const ctl=new AbortController();
+    const r=await sb(`/storage/v1/object/authenticated/${BUCKET}/${encodeURIComponent(objName(f))}`,{headers:rg?{Range:`bytes=${rg.a}-${rg.z}`}:{},ctl});
+    if(r.status==404||r.status==400){await r.arrayBuffer().catch(()=>{});return{code:404}}
+    if(!r.ok)throw await sbErr(r);
+    let st=Readable.fromWeb(r.body);if(rg&&r.status==200)st=st.pipe(slicer(rg.a,rg.z)); // si Supabase ignore Range, on découpe nous-mêmes
+    return rg?{code:206,len:rg.z-rg.a+1,cr:`bytes ${rg.a}-${rg.z}/${f.size}`,stream:st,abort:()=>ctl.abort()}:{code:200,len:f.size,stream:st,abort:()=>ctl.abort()}}
+}:{
+  async put(name,buf){const pth=path.join(UP,name);await fs.promises.writeFile(pth+'.part',buf);fs.renameSync(pth+'.part',pth)},
+  async del(name){try{fs.unlinkSync(path.join(UP,name))}catch(e){if(e.code!='ENOENT')throw e}},
+  async read(f,range){const pth=path.join(UP,objName(f));let size;try{size=fs.statSync(pth).size}catch{return{code:404}}const rg=parseRange(range,size);if(rg&&rg.bad)return{code:416,size};const a=rg?rg.a:0,z=rg?rg.z:size-1;return{code:rg?206:200,len:z-a+1,cr:rg?`bytes ${a}-${z}/${size}`:undefined,stream:fs.createReadStream(pth,{start:a,end:z})}}
+};
+// Suppression robuste : le nom est noté dans db.trash avant la suppression ; si Supabase échoue, on réessaie plus tard
+async function purge(n){try{await store.del(n);db.trash=db.trash.filter(x=>x!=n);save()}catch(e){console.error('[stockage] suppression impossible, nouvel essai plus tard :',redact(e.message))}}
+async function retryTrash(){for(const n of [...db.trash])await purge(n)}
+setInterval(()=>retryTrash().catch(()=>{}),6e5).unref();
+let upBusy=0; // envois simultanés limités (les fichiers sont gardés en mémoire le temps de l'envoi)
+function rmFile(id){const f=db.files[id];if(!f)return;const n=objName(f);delete db.files[id];db.trash.push(n);save();purge(n)}
 function dropFile(id){for(const c of Object.values(db.chats))if(c.msgs.some(m=>m.file&&m.file.id==id))return;rmFile(id)}
 setInterval(()=>{const now=Date.now(),used=new Set(Object.values(db.users).map(x=>x.photo));Object.values(db.files).forEach(f=>{if(now-f.ts>36e5&&!f.chats.length&&!used.has(f.id))rmFile(f.id)})},18e5).unref();
 async function upload(req,url,u){
@@ -56,28 +126,32 @@ async function upload(req,url,u){
   if(len>max){req.resume();throw E(413,`Fichier trop volumineux (maximum ${max/MB} Mo)`)}
   if(!rate('up:'+u,60,36e5)){req.resume();throw E(429,"Trop d'envois, réessayez plus tard")}
   const used=Object.values(db.files).filter(f=>f.owner==u).reduce((a,f)=>a+f.size,0);if(used+len>QUOTA){req.resume();throw E(413,'Espace de stockage plein : supprimez des fichiers envoyés')}
-  const name=cleanName(decodeURIComponent(url.searchParams.get('name')||'fichier')),id=crypto.randomBytes(16).toString('hex'),tmp=path.join(UP,id+'.part');
-  let n=0,head=Buffer.alloc(0),t;const out=fs.createWriteStream(tmp);
+  const name=cleanName(decodeURIComponent(url.searchParams.get('name')||'fichier')),id=crypto.randomBytes(16).toString('hex');
+  if(upBusy>=1){req.resume();throw E(503,'Serveur occupé, réessayez dans un instant')}
+  upBusy++;let buf,t;
   try{
-    await new Promise((ok,ko)=>{req.on('data',c=>{n+=c.length;if(head.length<4096)head=Buffer.concat([head,c.subarray(0,4096-head.length)]);if(n>max){ko(E(413,'Fichier trop volumineux'));req.destroy();out.destroy()}});req.on('aborted',()=>ko(E(400,'Envoi interrompu')));req.on('error',ko);out.on('error',ko);out.on('finish',ok);req.pipe(out)});
-    if(!n)throw E(400,'Fichier vide');
-    t=sniff(head,kind,name);
+    const chunks=[];let got=0;
+    await new Promise((ok,ko)=>{req.on('data',c=>{got+=c.length;if(got>max){ko(E(413,'Fichier trop volumineux'));req.destroy();return}chunks.push(c)});req.on('end',ok);req.on('aborted',()=>ko(E(400,'Envoi interrompu')));req.on('error',ko)});
+    if(!got)throw E(400,'Fichier vide');
+    buf=Buffer.concat(chunks);chunks.length=0;
+    t=sniff(buf.subarray(0,4096),kind,name);
     if(!t)throw E(415,kind=='doc'?'Type de document non autorisé (PDF, Office, texte, CSV ou RTF uniquement)':"Ce fichier n'est pas "+({avatar:'une image JPEG, PNG ou WebP valide',image:'une image valide',video:'une vidéo MP4, MOV ou WebM valide',voice:'un message vocal valide'}[kind]));
-    fs.renameSync(tmp,path.join(UP,id+'.'+t.ext));
-  }catch(e){fs.unlink(tmp,()=>{});throw e}
+    try{await store.put(id+'.'+t.ext,buf,t.mime)}catch(e){console.error('[stockage] envoi refusé :',redact(e.message));throw E(502,'Stockage des fichiers indisponible, réessayez dans un instant')}
+  }finally{upBusy--}
+  const n=buf.length;
   db.files[id]={id,owner:u,kind,mime:t.mime,ext:t.ext,size:n,name,ts:Date.now(),chats:[]};save();
   return{id,kind,mime:t.mime,size:n,name}}
 async function serveFile(req,res,url,u){
   if(!u||!db.users[u])throw E(401,'auth');
   const id=url.pathname.slice(10),f=/^[a-f0-9]{32}$/.test(id)&&db.files[id];if(!f)throw E(404,'Fichier introuvable');
   if(f.owner!=u&&f.kind!='avatar'&&!f.chats.some(cid=>db.chats[cid]&&db.chats[cid].members.includes(u)))throw E(404,'Fichier introuvable');
-  let st;try{st=fs.statSync(fpath(f))}catch{throw E(404,'Fichier introuvable')}
-  const size=st.size,rg=/^bytes=(\d*)-(\d*)$/.exec(req.headers.range||'');let a=0,z=size-1,code=200;
-  if(rg&&(rg[1]||rg[2])){a=rg[1]?+rg[1]:Math.max(0,size-+rg[2]);z=rg[1]&&rg[2]?Math.min(+rg[2],size-1):size-1;if(a>z||a>=size){res.writeHead(416,{'Content-Range':'bytes */'+size});return res.end()}code=206}
+  let r;try{r=await store.read(f,req.headers.range)}catch(e){console.error('[stockage] lecture impossible :',redact(e.message));throw E(502,'Stockage des fichiers indisponible, réessayez dans un instant')}
+  if(r.code==404)throw E(404,'Fichier introuvable');
+  if(r.code==416){res.writeHead(416,{'Content-Range':'bytes */'+(r.size||f.size)});return res.end()}
   const dl=url.searchParams.get('dl')=='1'||f.kind=='doc';
-  const h={'Content-Type':f.mime,'Content-Length':z-a+1,'Accept-Ranges':'bytes','Cache-Control':'private, max-age=86400','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; sandbox",'Content-Disposition':(dl?'attachment':'inline')+"; filename*=UTF-8''"+encodeURIComponent(f.name)};
-  if(code==206)h['Content-Range']=`bytes ${a}-${z}/${size}`;
-  res.writeHead(code,h);fs.createReadStream(fpath(f),{start:a,end:z}).pipe(res)}
+  const h={'Content-Type':f.mime,'Content-Length':r.len,'Accept-Ranges':'bytes','Cache-Control':'private, max-age=86400','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; sandbox",'Content-Disposition':(dl?'attachment':'inline')+"; filename*=UTF-8''"+encodeURIComponent(f.name)};
+  if(r.code==206)h['Content-Range']=r.cr;
+  res.writeHead(r.code,h);res.on('close',()=>{if(!res.writableFinished&&r.abort)r.abort()});r.stream.on('error',()=>res.destroy());r.stream.pipe(res)}
 const commOf=(u,id,adm)=>{const k=db.comms[id];if(!k||!k.members.includes(u))throw E(404,'Communauté introuvable');if(adm&&!k.admins.includes(u))throw E(403,'Réservé aux administrateurs');return k};
 function addMsg(c,u,text,x={}){const t=String(text||'').trim().slice(0,4000);let fl=null;
   if(x.fileObj)fl=x.fileObj;else if(x.file){const f=db.files[x.file];if(!f||f.owner!=u||f.kind=='avatar')throw E(400,'Fichier introuvable, renvoyez-le');fl={id:f.id,kind:f.kind,mime:f.mime,size:f.size,name:f.name};if(+x.dur>0)fl.dur=Math.min(Math.round(+x.dur),3600)}
@@ -153,7 +227,7 @@ const R={
 'POST /api/status/del':async(b,u)=>{const i=db.statuses.findIndex(x=>x.id==b.id&&x.from==u);if(i<0)throw E(404,'Statut introuvable');db.statuses.splice(i,1);save();return{ok:1}},
 };
 const T={'.html':'text/html;charset=utf-8','.js':'text/javascript','.json':'application/json','.svg':'image/svg+xml','.png':'image/png'};
-http.createServer(async(req,res)=>{
+const server=http.createServer(async(req,res)=>{
   const url=new URL(req.url,'http://x'),key=req.method+' '+url.pathname;
   if(url.pathname.startsWith('/api/')){
     try{
@@ -177,4 +251,13 @@ http.createServer(async(req,res)=>{
   const f=path.join(PUB,url.pathname=='/'?'index.html':decodeURIComponent(url.pathname));
   if(!f.startsWith(PUB)||!fs.existsSync(f)||fs.statSync(f).isDirectory()){res.writeHead(404);return res.end('Not found')}
   res.writeHead(200,{'Content-Type':T[path.extname(f)]||'application/octet-stream','Cache-Control':'no-cache'});fs.createReadStream(f).pipe(res);
-}).listen(PORT,()=>console.log('Bulle sur le port '+PORT+(SHOW_CODE&&!process.env.RESEND_API_KEY?' (MODE TEST : codes affichés à l\'écran)':'')));
+});
+async function boot(){
+  if(USE_SB){console.log(`[Supabase] chargement de l'état depuis ${new URL(SB_URL).host} (public.bulle_state, id='main')…`);await loadState()}
+  else{try{Object.assign(db,JSON.parse(fs.readFileSync(DB)))}catch(e){if(e.code!='ENOENT')throw new Error('Lecture de '+DB+' impossible ('+e.message+') : refus de démarrer avec une base vide.')}}
+  loaded=true;afterLoad();
+  if(USE_SB&&!(await flushNow(60000)))throw new Error("La sauvegarde initiale Supabase n'a pas été confirmée : démarrage annulé.");
+  console.log(`[état] ${Object.keys(db.users).length} comptes, ${Object.keys(db.chats).length} discussions, ${Object.keys(db.files).length} fichiers`);
+  retryTrash().catch(()=>{});
+  server.listen(PORT,()=>console.log('Bulle sur le port '+PORT+(USE_SB?' — base et fichiers : Supabase':' — MODE DÉVELOPPEMENT LOCAL (fichiers sur disque)')+(SHOW_CODE&&!process.env.RESEND_API_KEY?' (MODE TEST : codes affichés à l\'écran)':'')))}
+boot().catch(e=>{console.error("\n[BULLE] DÉMARRAGE IMPOSSIBLE : "+redact(e.message)+"\nLe serveur ne démarre pas, pour ne pas écraser vos données avec une base vide.\n");process.exit(1)});
