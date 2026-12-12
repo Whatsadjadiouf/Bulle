@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://bullebulle-messagerie-2026.onrender.com/sitemap.xml
