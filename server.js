@@ -1,6 +1,5 @@
 // Bulle — serveur de messagerie (Node 18+, aucune dépendance)
 const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto');
-const nodemailer=require('nodemailer');
 const PORT=process.env.PORT||3000,DB=process.env.DATA_FILE||path.join(__dirname,'data.json'),PUB=path.join(__dirname,'public');
 const {Readable,Transform}=require('stream');
 // ---- Configuration du stockage ----
@@ -18,9 +17,9 @@ const UP=process.env.UPLOAD_DIR||path.join(path.dirname(DB),'uploads'); // utili
 if(!USE_SB){fs.mkdirSync(UP,{recursive:true});fs.readdirSync(UP).filter(x=>x.endsWith('.part')).forEach(x=>fs.unlinkSync(path.join(UP,x)))}
 const QUOTA=(+process.env.USER_QUOTA_MB||500)*1048576;
 const SHOW_CODE=!PROD&&process.env.DEV_SHOW_CODE=='1';
-const SMTP_USER=String(process.env.SMTP_USER||'').trim();
-const SMTP_PASS=String(process.env.SMTP_APP_PASSWORD||'').replace(/\s/g,'');
-const SMTP_READY=!!(SMTP_USER&&SMTP_PASS);
+const BREVO_API_KEY=String(process.env.BREVO_API_KEY||'').trim();
+const BREVO_SENDER_EMAIL=String(process.env.BREVO_SENDER_EMAIL||'').trim();
+const MAIL_READY=!!(BREVO_API_KEY&&BREVO_SENDER_EMAIL);
 let db={users:{},tokens:{},chats:{},calls:{},statuses:[],emails:{},comms:{},files:{},trash:[],tmeta:{}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 // ---- Client Supabase (fetch natif de Node.js, aucune dépendance) ----
@@ -75,17 +74,25 @@ const normEmail=e=>{e=String(e||'').trim().toLowerCase();return e.length<=254&&/
 const hash=(e,c)=>crypto.createHmac('sha256',SECRET).update(e+':'+c).digest('hex');
 async function mail(to,code){
   try {
-    const transporter=nodemailer.createTransport({
-      host:'smtp.gmail.com',port:587,secure:false,
-      auth:{user:SMTP_USER,pass:SMTP_PASS}
+    const r=await fetch('https://api.brevo.com/v3/smtp/email',{
+      method:'POST',
+      headers:{'accept':'application/json','api-key':BREVO_API_KEY,'content-type':'application/json'},
+      body:JSON.stringify({
+        sender:{name:'Bulle',email:BREVO_SENDER_EMAIL},
+        to:[{email:to}],
+        subject:'Votre code Bulle : '+code,
+        textContent:`Votre code de confirmation Bulle est ${code}.\nIl expire dans 10 minutes. Si vous n'avez pas demandé ce code, ignorez ce message.`
+      })
     });
-    await transporter.sendMail({
-      from:process.env.MAIL_FROM||'Bulle <'+SMTP_USER+'>',
-      to,subject:'Votre code Bulle : '+code,
-      text:`Votre code de confirmation Bulle est ${code}.\nIl expire dans 10 minutes. Si vous n'avez pas demandé ce code, ignorez ce message.`
-    });
+    if(!r.ok){
+      let detail='';
+      try { const data=await r.json(); detail=data.message||data.code||''; } catch {}
+      console.error('Erreur API Brevo :',r.status,detail);
+      throw E(502,"Brevo n'a pas pu envoyer l'e-mail. Vérifiez la configuration de l'expéditeur.");
+    }
   } catch(e) {
-    console.error('Erreur Gmail SMTP :',e.code||e.message);
+    if(e.status) throw e;
+    console.error('Erreur connexion Brevo :',e.message);
     throw E(502,"Impossible d'envoyer l'e-mail, réessayez dans un instant");
   }
 }
@@ -222,12 +229,12 @@ function addMsg(c,u,text,x={}){const t=String(text||'').trim().slice(0,4000);let
   delete c.hid;let d=false;c.members.forEach(p=>{if(p!=u&&push(p,'msg',{chat:c.id,msg:m}))d=true});if(d)m.st=2;c.msgs.push(m);if(c.msgs.length>2000)c.msgs.shift();c.lr=c.lr||{};c.lr[u]=m.ts;if(fl){const f=db.files[fl.id];if(f&&!f.chats.includes(c.id))f.chats.push(c.id)}save();return m}
 const R={
 'POST /api/otp':async(b,u,req)=>{const em=normEmail(b.email);if(!em)throw E(400,'Adresse e-mail invalide');
-  if(!SMTP_READY&&!SHOW_CODE)throw E(503,"L'envoi d'e-mails n'est pas encore configuré");
+  if(!MAIL_READY&&!SHOW_CODE)throw E(503,"L'envoi d'e-mails n'est pas encore configuré");
   const ip=String(req.headers['x-forwarded-for']||req.socket.remoteAddress||'').split(',')[0].trim();
   const o=otps[em];if(o&&Date.now()-o.ts<60000)throw E(429,'Patientez 60 secondes avant de redemander un code');
   if(!rate('ip:'+ip,20,36e5)||!rate('em:'+em,5,36e5))throw E(429,'Trop de demandes, réessayez plus tard');
   const code=String(crypto.randomInt(100000,1000000));otps[em]={h:hash(em,code),ts:Date.now(),exp:Date.now()+6e5,tries:0};
-  if(!SMTP_READY){console.log('[TEST] code pour',em,':',code);return{ok:1,dev:code}}
+  if(!MAIL_READY){console.log('[TEST] code pour',em,':',code);return{ok:1,dev:code}}
   try{await mail(em,code)}catch(e){delete otps[em];throw e}return{ok:1}},
 'POST /api/verify':async(b,u)=>{const em=normEmail(b.email),o=otps[em],code=String(b.code||'').trim();
   if(!em||!o||o.exp<Date.now()||o.tries>=5){delete otps[em];throw E(400,"Code expiré ou trop d'essais, redemandez un code")}
@@ -352,5 +359,5 @@ async function boot(){
   loaded=true;afterLoad();
   console.log(`[état] ${Object.keys(db.users).length} comptes, ${Object.keys(db.chats).length} discussions, ${Object.keys(db.files).length} fichiers`);
   retryTrash().catch(()=>{});
-  server.listen(PORT,()=>console.log('Bulle sur le port '+PORT+(USE_SB?' — base et fichiers : Supabase':' — MODE DÉVELOPPEMENT LOCAL (fichiers sur disque)')+(SHOW_CODE&&!SMTP_READY?' (MODE TEST : codes affichés à l\'écran)':'')))}
+  server.listen(PORT,()=>console.log('Bulle sur le port '+PORT+(USE_SB?' — base et fichiers : Supabase':' — MODE DÉVELOPPEMENT LOCAL (fichiers sur disque)')+(SHOW_CODE&&!MAIL_READY?' (MODE TEST : codes affichés à l\'écran)':'')))}
 boot().catch(e=>{console.error("\n[BULLE] DÉMARRAGE IMPOSSIBLE : "+redact(e.message)+"\nLe serveur ne démarre pas, pour ne pas écraser vos données avec une base vide.\n");process.exit(1)});
