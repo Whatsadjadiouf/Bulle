@@ -1,5 +1,6 @@
 // Bulle — serveur de messagerie (Node 18+, aucune dépendance)
 const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto');
+const nodemailer=require('nodemailer');
 const PORT=process.env.PORT||3000,DB=process.env.DATA_FILE||path.join(__dirname,'data.json'),PUB=path.join(__dirname,'public');
 const {Readable,Transform}=require('stream');
 // ---- Configuration du stockage ----
@@ -16,7 +17,10 @@ if(USE_SB&&!/^https:\/\//i.test(SB_URL)&&process.env.SUPABASE_ALLOW_INSECURE_HTT
 const UP=process.env.UPLOAD_DIR||path.join(path.dirname(DB),'uploads'); // utilisé uniquement en développement sans Supabase
 if(!USE_SB){fs.mkdirSync(UP,{recursive:true});fs.readdirSync(UP).filter(x=>x.endsWith('.part')).forEach(x=>fs.unlinkSync(path.join(UP,x)))}
 const QUOTA=(+process.env.USER_QUOTA_MB||500)*1048576;
-const SHOW_CODE=process.env.DEV_SHOW_CODE=='1'; // MODE TEST uniquement : affiche le code à l'écran au lieu de l'envoyer
+const SHOW_CODE=!PROD&&process.env.DEV_SHOW_CODE=='1';
+const SMTP_USER=String(process.env.SMTP_USER||'').trim();
+const SMTP_PASS=String(process.env.SMTP_APP_PASSWORD||'').replace(/\s/g,'');
+const SMTP_READY=!!(SMTP_USER&&SMTP_PASS);
 let db={users:{},tokens:{},chats:{},calls:{},statuses:[],emails:{},comms:{},files:{},trash:[],tmeta:{}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 // ---- Client Supabase (fetch natif de Node.js, aucune dépendance) ----
@@ -70,8 +74,20 @@ const rate=(k,n,w)=>{const t=Date.now(),a=hits[k]=(hits[k]||[]).filter(x=>x>t-w)
 const normEmail=e=>{e=String(e||'').trim().toLowerCase();return e.length<=254&&/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e)?e:''};
 const hash=(e,c)=>crypto.createHmac('sha256',SECRET).update(e+':'+c).digest('hex');
 async function mail(to,code){
-  const r=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+process.env.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({from:process.env.MAIL_FROM||'Bulle <onboarding@resend.dev>',to:[to],subject:'Votre code Bulle : '+code,text:`Votre code de confirmation Bulle est ${code}.\nIl expire dans 10 minutes. Si vous n'avez pas demandé ce code, ignorez ce message.`})});
-  if(!r.ok){console.error('Resend',r.status,(await r.text()).slice(0,200));throw E(502,"Impossible d'envoyer l'e-mail, réessayez dans un instant")}
+  try {
+    const transporter=nodemailer.createTransport({
+      host:'smtp.gmail.com',port:465,secure:true,
+      auth:{user:SMTP_USER,pass:SMTP_PASS}
+    });
+    await transporter.sendMail({
+      from:process.env.MAIL_FROM||'Bulle <'+SMTP_USER+'>',
+      to,subject:'Votre code Bulle : '+code,
+      text:`Votre code de confirmation Bulle est ${code}.\nIl expire dans 10 minutes. Si vous n'avez pas demandé ce code, ignorez ce message.`
+    });
+  } catch(e) {
+    console.error('Erreur Gmail SMTP :',e.code||e.message);
+    throw E(502,"Impossible d'envoyer l'e-mail, réessayez dans un instant");
+  }
 }
 const setCall=(r,s)=>{r.status=s;push(r.from,'calllog',r);push(r.to,'calllog',r);save()};
 const MB=1048576,LIM={avatar:2*MB,image:10*MB,video:50*MB,voice:10*MB,doc:25*MB};
@@ -206,12 +222,12 @@ function addMsg(c,u,text,x={}){const t=String(text||'').trim().slice(0,4000);let
   delete c.hid;let d=false;c.members.forEach(p=>{if(p!=u&&push(p,'msg',{chat:c.id,msg:m}))d=true});if(d)m.st=2;c.msgs.push(m);if(c.msgs.length>2000)c.msgs.shift();c.lr=c.lr||{};c.lr[u]=m.ts;if(fl){const f=db.files[fl.id];if(f&&!f.chats.includes(c.id))f.chats.push(c.id)}save();return m}
 const R={
 'POST /api/otp':async(b,u,req)=>{const em=normEmail(b.email);if(!em)throw E(400,'Adresse e-mail invalide');
-  if(!process.env.RESEND_API_KEY&&!SHOW_CODE)throw E(503,"L'envoi d'e-mails n'est pas encore configuré");
+  if(!SMTP_READY&&!SHOW_CODE)throw E(503,"L'envoi d'e-mails n'est pas encore configuré");
   const ip=String(req.headers['x-forwarded-for']||req.socket.remoteAddress||'').split(',')[0].trim();
   const o=otps[em];if(o&&Date.now()-o.ts<60000)throw E(429,'Patientez 60 secondes avant de redemander un code');
   if(!rate('ip:'+ip,20,36e5)||!rate('em:'+em,5,36e5))throw E(429,'Trop de demandes, réessayez plus tard');
   const code=String(crypto.randomInt(100000,1000000));otps[em]={h:hash(em,code),ts:Date.now(),exp:Date.now()+6e5,tries:0};
-  if(!process.env.RESEND_API_KEY){console.log('[TEST] code pour',em,':',code);return{ok:1,dev:code}}
+  if(!SMTP_READY){console.log('[TEST] code pour',em,':',code);return{ok:1,dev:code}}
   try{await mail(em,code)}catch(e){delete otps[em];throw e}return{ok:1}},
 'POST /api/verify':async(b,u)=>{const em=normEmail(b.email),o=otps[em],code=String(b.code||'').trim();
   if(!em||!o||o.exp<Date.now()||o.tries>=5){delete otps[em];throw E(400,"Code expiré ou trop d'essais, redemandez un code")}
@@ -336,5 +352,5 @@ async function boot(){
   loaded=true;afterLoad();
   console.log(`[état] ${Object.keys(db.users).length} comptes, ${Object.keys(db.chats).length} discussions, ${Object.keys(db.files).length} fichiers`);
   retryTrash().catch(()=>{});
-  server.listen(PORT,()=>console.log('Bulle sur le port '+PORT+(USE_SB?' — base et fichiers : Supabase':' — MODE DÉVELOPPEMENT LOCAL (fichiers sur disque)')+(SHOW_CODE&&!process.env.RESEND_API_KEY?' (MODE TEST : codes affichés à l\'écran)':'')))}
+  server.listen(PORT,()=>console.log('Bulle sur le port '+PORT+(USE_SB?' — base et fichiers : Supabase':' — MODE DÉVELOPPEMENT LOCAL (fichiers sur disque)')+(SHOW_CODE&&!SMTP_READY?' (MODE TEST : codes affichés à l\'écran)':'')))}
 boot().catch(e=>{console.error("\n[BULLE] DÉMARRAGE IMPOSSIBLE : "+redact(e.message)+"\nLe serveur ne démarre pas, pour ne pas écraser vos données avec une base vide.\n");process.exit(1)});
