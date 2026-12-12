@@ -76,7 +76,7 @@ const hash=(e,c)=>crypto.createHmac('sha256',SECRET).update(e+':'+c).digest('hex
 async function mail(to,code){
   try {
     const transporter=nodemailer.createTransport({
-      host:'smtp.gmail.com',port:465,secure:true,
+      host:'smtp.gmail.com',port:587,secure:false,
       auth:{user:SMTP_USER,pass:SMTP_PASS}
     });
     await transporter.sendMail({
