@@ -120,7 +120,7 @@ const ttl=c=>c.g?c.name:nm(oth(c));
 const ini=c=>c.g?(c.ann?'📢':'👥'):(ttl(c).replace('+','')[0]||'?').toUpperCase();
 const lastTs=c=>c.msgs.length?c.msgs[c.msgs.length-1].ts:0;
 const avImg=id=>`<img src="/api/file/${id}?mt=${S.mt}" alt="">`,avh=c=>(c.g&&c.photo)?avImg(c.photo):(!c.g&&oth(c).photo)?avImg(oth(c).photo):ini(c),avm=x=>x.photo?avImg(x.photo):esc((nm(x).replace('+','')[0]||'?').toUpperCase());
-const unread=c=>c.msgs.filter(m=>m.from!=me()&&m.ts>(c.lr||0)).length;
+let unread=c=>c.msgs.filter(m=>m.from!=me()&&m.ts>(c.lr||0)).length;
 const isFav=c=>S.me.fav.includes(c.id),isAdm=c=>(c.admins||[]).includes(me());
 const pn=ph=>{for(const c of Object.values(S.chats)){const m=c.members.find(x=>x.phone==ph);if(m&&m.name)return m.name}return '+'+ph};
 const contacts=()=>{const m={};Object.values(S.chats).forEach(c=>c.members.forEach(x=>{if(x.phone!=me())m[x.phone]=nm(x)+(x.name?' (+'+x.phone+')':'')}));return Object.entries(m).map(([id,label])=>({id,label}))};
@@ -236,7 +236,7 @@ const sepOf=i=>i==0||new Date(cur.msgs[i-1].ts).toDateString()!=new Date(cur.msg
 /* ---- Médias : photos, vidéos, documents, messages vocaux ---- */
 const sz=n=>n<1024?n+' o':n<1048576?Math.round(n/1024)+' Ko':(n/1048576).toFixed(1)+' Mo',dur=s=>Math.floor((s||0)/60)+':'+String(Math.round((s||0)%60)).padStart(2,'0');
 const fu=(f,dl)=>`/api/file/${f.id}?mt=${S.mt}${dl?'&dl=1':''}`;
-const prev=m=>m.file?({image:'📷 Photo',video:'🎥 Vidéo',voice:'🎤 Message vocal',doc:'📄 '+m.file.name}[m.file.kind]||'Fichier')+(m.text?' '+m.text:''):m.text;
+let prev=m=>m.file?({image:'📷 Photo',video:'🎥 Vidéo',voice:'🎤 Message vocal',doc:'📄 '+m.file.name}[m.file.kind]||'Fichier')+(m.text?' '+m.text:''):m.text;
 function fileHtml(x,i){const f=x.file;if(!f)return '';const mm=`<span class="mm" onclick="event.stopPropagation();msgMenu(${i})">⋯</span>`;
 if(f.kind=='image')return mm+`<img class="mi" src="${fu(f)}" loading="lazy" alt="Photo" onclick="event.stopPropagation();viewImg('${f.id}')">`;
 if(f.kind=='video')return mm+`<video class="mi" controls preload="metadata" playsinline src="${fu(f)}" onclick="event.stopPropagation()"></video><a href="${fu(f,1)}" onclick="event.stopPropagation()" style="font-size:12px;color:var(--p)">⬇ Télécharger la vidéo (${sz(f.size)})</a><br>`;
@@ -248,7 +248,7 @@ function upl(p){return new Promise((ok,ko)=>{const x=new XMLHttpRequest();p.x=x;
 x.upload.onprogress=e=>{if(e.lengthComputable){p.pct=Math.round(e.loaded/e.total*100);const t=$('pt'+p.id),i=$('pg'+p.id);if(t)t.textContent=p.pct+' %';if(i)i.style.width=p.pct+'%';p.onp&&p.onp(p.pct)}};
 x.onload=()=>{let j={};try{j=JSON.parse(x.responseText)}catch{}x.status==200?ok(j):ko(new Error(j.error||"Échec de l'envoi ("+x.status+')'))};x.onerror=()=>ko(new Error("Connexion perdue pendant l'envoi"));x.onabort=()=>ko(new Error('Envoi annulé'));x.send(p.file)})}
 async function sendFile(file,kind,name,extra={}){if(!cur)return;if(file.size>LIM[kind]*1048576)return alert(`Fichier trop volumineux : ${sz(file.size)} (maximum ${LIM[kind]} Mo).`);const p={id:'p'+(++pidn),chat:cur.id,name:name||file.name||'fichier',kind,file,pct:0,err:null,extra,cap:extra.cap||''};P.push(p);runUp(p)}
-async function runUp(p){p.err=null;p.pct=0;if(cur&&cur.id==p.chat)render();try{const f=await upl(p);const m=await api('msg',{chat:p.chat,text:p.cap,file:f.id,dur:p.extra.dur});const c=S.chats[p.chat];if(c){c.msgs.push(m);c.lr=m.ts}P=P.filter(x=>x!==p);refresh()}catch(e){if(e.message=='Envoi annulé')P=P.filter(x=>x!==p);else p.err=e.message;if(cur&&cur.id==p.chat)render()}}
+async function runUp(p){p.err=null;p.pct=0;if(cur&&cur.id==p.chat)render();try{const f=await upl(p);const m=await api('msg',{chat:p.chat,text:p.cap,file:f.id,dur:p.extra.dur,once:p.extra.once,tr:p.extra.tr});const c=S.chats[p.chat];if(c){c.msgs.push(m);c.lr=m.ts}P=P.filter(x=>x!==p);refresh()}catch(e){if(e.message=='Envoi annulé')P=P.filter(x=>x!==p);else p.err=e.message;if(cur&&cur.id==p.chat)render()}}
 function cancelUp(id){const p=P.find(x=>x.id==id);if(!p)return;if(p.x&&p.x.readyState>0&&p.x.readyState<4)p.x.abort();else{P=P.filter(x=>x!==p);if(cur)render()}}
 function retry(id){const p=P.find(x=>x.id==id);p&&runUp(p)}
 async function bmp(f){try{return await createImageBitmap(f)}catch{return await new Promise((ok,ko)=>{const i=new Image();i.onload=()=>ok(i);i.onerror=ko;i.src=URL.createObjectURL(f)})}}
@@ -330,5 +330,6 @@ else if(d.type=='end')cleanup()}
 function endCall(){if(cl&&cl.id)api('call',{type:cl.inc&&!pc?'reject':'end',callId:cl.id}).catch(()=>{});cleanup()}
 function cleanup(){ring(0);cl&&cl.iv&&clearInterval(cl.iv);clearTimeout(rT);pc&&pc.close();ls&&ls.getTracks().forEach(t=>t.stop());pc=ls=cl=null;$('rv').srcObject=null;$('s-call').style.display='none';api('state').then(r=>{S.calls=r.calls;if(tb==3)draw()}).catch(()=>{})}
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
-S.tok?boot():show('s-reg');
-</script></body></html>
+addEventListener('load',()=>{S.tok?boot():show('s-reg')});
+</script>
+<script src="ext-messaging.js"></script></body></html>

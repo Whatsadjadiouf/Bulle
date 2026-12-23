@@ -60,13 +60,13 @@ function afterLoad(){
   db.secret=db.secret||crypto.randomBytes(32).toString('hex');SECRET=process.env.OTP_SECRET||db.secret;db.trash=db.trash||[];db.tmeta=db.tmeta||{};
   for(const t in db.tokens){if(!db.tmeta[t])db.tmeta[t]={ts:Date.now(),seen:Date.now()};mtIndex.set(mtOf(t),t)}
   purgeStatuses();
-  Object.values(db.chats).forEach(c=>{if(!c.lr){c.lr={};c.members.forEach(p=>c.lr[p]=Date.now())}if(c.g&&!c.admins)c.admins=[c.members[0]]});save()}
+  Object.values(db.chats).forEach(c=>{if(!c.lr){c.lr={};c.members.forEach(p=>c.lr[p]=Date.now())}if(c.g&&!c.admins)c.admins=[c.members[0]]});try{EXT.purge()}catch(e){console.error('[messagerie] nettoyage :',e.message)}save()}
 const otps={},hits={}; // codes en mémoire uniquement (jamais écrits sur disque), gardés sous forme hachée
 const clients={};
 const push=(p,ev,d)=>{const s=clients[p];if(!s||!s.size)return false;s.forEach(r=>r.write(`event: ${ev}\ndata: ${JSON.stringify(d)}\n\n`));return true};
 const norm=p=>String(p||'').replace(/\D/g,'');
 const E=(s,m)=>Object.assign(new Error(m),{s});
-const pub=(c,full,u)=>({id:c.id,g:c.g,name:c.name,ann:!!c.ann,comm:c.comm||'',desc:c.desc||'',photo:c.photo||'',admins:c.admins||[],lr:(c.lr||{})[u]||0,members:c.members.map(p=>({phone:p,name:(db.users[p]||{}).name||'',photo:(db.users[p]||{}).photo||''})),msgs:full?c.msgs.filter(m=>!(m.h||[]).includes(u)).slice(-200):[]});
+const pub=(c,full,u)=>({id:c.id,g:c.g,name:c.name,ann:!!c.ann,comm:c.comm||'',desc:c.desc||'',photo:c.photo||'',pins:(c.pins||[]),eph:c.eph||0,admins:c.admins||[],lr:(c.lr||{})[u]||0,members:c.members.map(p=>({phone:p,name:(db.users[p]||{}).name||'',photo:(db.users[p]||{}).photo||''})),msgs:full?c.msgs.filter(m=>!(m.h||[]).includes(u)&&!(m.exp&&m.exp<=Date.now())).slice(-200):[]});
 const mine=u=>Object.values(db.chats).filter(c=>c.members.includes(u)&&!(c.hid&&c.hid[u]));
 const chatOf=(u,id)=>{const c=db.chats[id];if(!c||!c.members.includes(u))throw E(404,'Discussion introuvable');return c};
 const rate=(k,n,w)=>{const t=Date.now(),a=hits[k]=(hits[k]||[]).filter(x=>x>t-w);if(a.length>=n)return false;a.push(t);return true};
@@ -162,7 +162,7 @@ async function upload(req,url,u){
   return{id,kind,mime:t.mime,size:n,name}}
 async function serveFile(req,res,url,u){
   if(!u||!db.users[u])throw E(401,'auth');
-  const id=url.pathname.slice(10),f=/^[a-f0-9]{32}$/.test(id)&&db.files[id];if(!f)throw E(404,'Fichier introuvable');
+  const id=url.pathname.slice(10),f=/^[a-f0-9]{32}$/.test(id)&&db.files[id];if(!f)throw E(404,'Fichier introuvable');if(f.once&&!EXT.onceOK(f,u,url))throw E(403,'Média à vue unique : ouvrez-le depuis la conversation');
   if(f.owner!=u&&f.kind!='avatar'&&!f.chats.some(cid=>db.chats[cid]&&db.chats[cid].members.includes(u))&&!(f.st&&statusVisible(f,u)))throw E(404,'Fichier introuvable');
   let r;try{r=await store.read(f,req.headers.range)}catch(e){console.error('[stockage] lecture impossible :',redact(e.message));throw E(502,'Stockage des fichiers indisponible, réessayez dans un instant')}
   if(r.code==404)throw E(404,'Fichier introuvable');
@@ -185,7 +185,7 @@ function movePhone(o,n){ // change le numéro : l'identité du compte est le num
   for(const p in U)if(U[p].blocked)U[p].blocked=U[p].blocked.map(r);
   for(const id of Object.keys(db.chats)){const c=db.chats[id];if(!c.members.includes(o))continue;c.members.forEach(p=>aff.add(p));
     c.members=c.members.map(r);c.admins=(c.admins||[]).map(r);if(c.lr&&c.lr[o]!==undefined){c.lr[n]=c.lr[o];delete c.lr[o]}
-    c.msgs.forEach(m=>{if(m.from===o)m.from=n;if(m.rx&&m.rx[o]!==undefined){m.rx[n]=m.rx[o];delete m.rx[o]}if(m.h)m.h=m.h.map(r)});
+    c.msgs.forEach(m=>{if(m.from===o)m.from=n;if(m.rx&&m.rx[o]!==undefined){m.rx[n]=m.rx[o];delete m.rx[o]}if(m.h)m.h=m.h.map(r);if(m.op)m.op=m.op.map(r)});
     if(!c.g){const nid=[...c.members].sort().join('|');if(nid!==id){delete db.chats[id];c.id=nid;db.chats[nid]=c;idmap[id]=nid}}}
   for(const p in U)if(U[p].fav)U[p].fav=U[p].fav.map(x=>idmap[x]||x);
   Object.values(db.files).forEach(f=>{if(f.owner===o)f.owner=n;f.chats=f.chats.map(x=>idmap[x]||x)});
@@ -200,7 +200,7 @@ function deleteAccount(u){ // supprime le compte et toutes les données qui s'y 
     if(!c.g){wipeChat(c);continue}
     c.members=c.members.filter(p=>p!=u);c.admins=(c.admins||[]).filter(p=>p!=u);if(c.lr)delete c.lr[u];
     const gone=[];c.msgs=c.msgs.filter(m=>{if(m.from===u){if(m.file)gone.push(m.file.id);return false}return true});
-    c.msgs.forEach(m=>{if(m.rx)delete m.rx[u];if(m.h)m.h=m.h.filter(x=>x!=u)});gone.forEach(dropFile);
+    c.msgs.forEach(m=>{if(m.rx)delete m.rx[u];if(m.h)m.h=m.h.filter(x=>x!=u);if(m.op)m.op=m.op.filter(x=>x!=u)});gone.forEach(dropFile);
     if(!c.members.length)wipeChat(c);else if(!c.admins.length)c.admins=[c.members[0]]}
   for(const k of Object.values(db.comms)){if(!k.members.includes(u))continue;k.members.forEach(p=>p!=u&&aff.add(p));k.members=k.members.filter(p=>p!=u);k.admins=k.admins.filter(p=>p!=u);const an=db.chats[k.ann];
     if(!k.members.length){k.groups.forEach(g=>{const c=db.chats[g];if(c)c.comm=''});if(an)wipeChat(an);delete db.comms[k.id]}else if(!k.admins.length){k.admins=[k.members[0]];if(an)an.admins=[k.members[0]]}}
@@ -222,10 +222,10 @@ function notifyPresence(p,on){if(!db.users[p])return;for(const c of contactsOf(p
 const commOf=(u,id,adm)=>{const k=db.comms[id];if(!k||!k.members.includes(u))throw E(404,'Communauté introuvable');if(adm&&!k.admins.includes(u))throw E(403,'Réservé aux administrateurs');return k};
 function addMsg(c,u,text,x={}){const t=String(text||'').trim().slice(0,4000);let fl=null;
   if(x.fileObj)fl=x.fileObj;else if(x.file){const f=db.files[x.file];if(!f||f.owner!=u||f.kind=='avatar'||f.st)throw E(400,'Fichier introuvable, renvoyez-le');fl={id:f.id,kind:f.kind,mime:f.mime,size:f.size,name:f.name};if(+x.dur>0)fl.dur=Math.min(Math.round(+x.dur),3600)}
-  if(!t&&!fl)throw E(400,'Message vide');
+  if(!t&&!fl&&!x.sticker)throw E(400,'Message vide');
   if(c.ann&&!(c.admins||[]).includes(u))throw E(403,'Seuls les administrateurs peuvent écrire ici');
   if(!c.g){const o=c.members.find(p=>p!=u);if(o&&db.users[o]){if((db.users[o].blocked||[]).includes(u))throw E(403,"Vous ne pouvez pas écrire à ce contact");if((db.users[u].blocked||[]).includes(o))throw E(403,'Débloquez ce contact pour lui écrire')}}
-  const m={id:crypto.randomUUID(),from:u,text:t,ts:Date.now(),st:1};if(x.r)m.r=String(x.r).slice(0,200);if(x.fwd)m.fwd=1;if(fl)m.file=fl;
+  const m={id:crypto.randomUUID(),from:u,text:t,ts:Date.now(),st:1};if(x.r)m.r=String(x.r).slice(0,200);if(x.fwd)m.fwd=1;if(fl)m.file=fl;EXT.decorate(c,m,x,fl);
   delete c.hid;let d=false;c.members.forEach(p=>{if(p!=u&&push(p,'msg',{chat:c.id,msg:m}))d=true});if(d)m.st=2;c.msgs.push(m);if(c.msgs.length>2000)c.msgs.shift();c.lr=c.lr||{};c.lr[u]=m.ts;if(fl){const f=db.files[fl.id];if(f&&!f.chats.includes(c.id))f.chats.push(c.id)}save();return m}
 const R={
 'POST /api/otp':async(b,u,req)=>{const em=normEmail(b.email);if(!em)throw E(400,'Adresse e-mail invalide');
@@ -254,10 +254,10 @@ const R={
 'POST /api/name':async(b,u)=>{const n=String(b.name||'').trim().slice(0,40);if(!n)throw E(400,'Nom requis');db.users[u].name=n;save();return{ok:1}},
 'POST /api/chat':async(b,u)=>{const ph=norm(b.phone);if(ph==u||!db.users[ph])throw E(404,"Ce numéro n'est pas inscrit sur Bulle");const id=[u,ph].sort().join('|');let c=db.chats[id];if(!c){c=db.chats[id]={id,g:false,members:[u,ph],msgs:[]};save();push(ph,'chat',pub(c,1,ph))}if(c.hid&&c.hid[u]){delete c.hid[u];save()}return pub(c,1,u)},
 'POST /api/group':async(b,u)=>{const name=String(b.name||'').trim().slice(0,40);if(!name)throw E(400,'Nom requis');const m=[...new Set([u,...(b.phones||[]).map(norm).filter(p=>db.users[p])])];if(m.length<2)throw E(400,'Ajoutez au moins un membre inscrit');const id='g'+crypto.randomBytes(6).toString('hex');const c=db.chats[id]={id,g:true,name,members:m,admins:[u],lr:{},msgs:[]};save();m.forEach(p=>p!=u&&push(p,'chat',pub(c,1,p)));return pub(c,1,u)},
-'POST /api/msg':async(b,u)=>addMsg(chatOf(u,b.chat),u,b.text,{r:b.r,file:b.file,dur:b.dur}),
+'POST /api/msg':async(b,u)=>addMsg(chatOf(u,b.chat),u,b.text,{r:b.r,file:b.file,dur:b.dur,sticker:b.sticker,once:!!b.once,tr:b.tr}),
 'POST /api/read':async(b,u)=>{const c=chatOf(u,b.chat);c.lr=c.lr||{};c.lr[u]=Date.now();if(db.users[u].rcpt!==false){c.msgs.forEach(m=>{if(m.from!=u&&m.st<3)m.st=3});c.members.forEach(p=>p!=u&&push(p,'st',{chat:c.id,st:3}))}save();return{ok:1}},
 'POST /api/del':async(b,u)=>{const c=chatOf(u,b.chat),m=c.msgs.find(x=>x.id==b.id);if(!m)throw E(404,'Message introuvable');
-  if(b.all){if(m.from!=u)throw E(403,'Vous ne pouvez supprimer pour tous que vos propres messages');c.msgs.splice(c.msgs.indexOf(m),1);if(m.file)dropFile(m.file.id);c.members.forEach(p=>p!=u&&push(p,'del',{chat:c.id,id:m.id}))}else{(m.h=m.h||[]).push(u)}save();return{ok:1}},
+  if(b.all){if(m.from!=u)throw E(403,'Vous ne pouvez supprimer pour tous que vos propres messages');c.msgs.splice(c.msgs.indexOf(m),1);c.pins=(c.pins||[]).filter(i=>i!=m.id);if(m.file)dropFile(m.file.id);c.members.forEach(p=>p!=u&&push(p,'del',{chat:c.id,id:m.id}))}else{(m.h=m.h||[]).push(u)}save();return{ok:1}},
 'POST /api/status':async(b,u)=>{const t=String(b.text||'').trim().slice(0,200);let fl=null;
   if(b.file){const f=db.files[b.file];if(!f||f.owner!=u||!['image','video'].includes(f.kind)||f.chats.length||f.st)throw E(400,'Fichier introuvable, renvoyez-le');fl={id:f.id,kind:f.kind,mime:f.mime,size:f.size,name:f.name};f.st=1}
   if(!t&&!fl)throw E(400,'Statut vide');purgeStatuses();db.statuses.push({id:crypto.randomUUID(),from:u,text:t,file:fl,ts:Date.now()});save();return{ok:1}},
@@ -273,10 +273,10 @@ const R={
   if(b.photo!==undefined){const old=me.photo;if(b.photo){const f=db.files[b.photo];if(!f||f.owner!=u||f.kind!='avatar')throw E(400,'Photo introuvable, renvoyez-la');me.photo=f.id}else me.photo='';if(old&&old!=me.photo)rmFile(old)}
   save();if(b.photo!==undefined||b.name!==undefined)new Set(mine(u).flatMap(c=>c.members)).forEach(p=>p!=u&&push(p,'sync',{}));return{ok:1}},
 'POST /api/block':async(b,u)=>{const p=norm(b.phone),me=db.users[u];if(p==u||!db.users[p])throw E(404,'Contact introuvable');me.blocked=(me.blocked||[]).filter(x=>x!=p);if(b.on)me.blocked.push(p);save();return{ok:1}},
-'GET /api/search':async(b,u)=>{const q=String(b.q||'').trim().toLowerCase();if(q.length<2)return{msgs:[]};const out=[];for(const c of mine(u))if(!b.chat||b.chat==c.id)for(const m of c.msgs)if(!(m.h||[]).includes(u)&&m.text.toLowerCase().includes(q))out.push({chat:c.id,id:m.id,text:m.text,ts:m.ts,from:m.from});return{msgs:out.sort((a,b)=>b.ts-a.ts).slice(0,50)}},
+'GET /api/search':async(b,u)=>{const q=String(b.q||'').trim().toLowerCase();if(q.length<2)return{msgs:[]};const out=[];for(const c of mine(u))if(!b.chat||b.chat==c.id)for(const m of c.msgs)if(!(m.h||[]).includes(u)&&!(m.exp&&m.exp<=Date.now())&&!m.sys&&m.text.toLowerCase().includes(q))out.push({chat:c.id,id:m.id,text:m.text,ts:m.ts,from:m.from});return{msgs:out.sort((a,b)=>b.ts-a.ts).slice(0,50)}},
 'POST /api/edit':async(b,u)=>{const c=chatOf(u,b.chat),m=c.msgs.find(x=>x.id==b.id&&x.from==u);if(!m)throw E(404,'Message introuvable');if(Date.now()-m.ts>9e5)throw E(403,'Un message ne peut être modifié que pendant 15 minutes');const t=String(b.text||'').trim().slice(0,4000);if(!t)throw E(400,'Message vide');m.text=t;m.ed=1;save();c.members.forEach(p=>p!=u&&push(p,'edit',{chat:c.id,id:m.id,text:t}));return m},
 'POST /api/react':async(b,u)=>{const c=chatOf(u,b.chat),m=c.msgs.find(x=>x.id==b.id);if(!m)throw E(404,'Message introuvable');m.rx=m.rx||{};const e=String(b.emoji||'').slice(0,8);if(!e||m.rx[u]==e)delete m.rx[u];else m.rx[u]=e;save();c.members.forEach(p=>p!=u&&push(p,'react',{chat:c.id,id:m.id,rx:m.rx}));return{rx:m.rx}},
-'POST /api/forward':async(b,u)=>{const src=chatOf(u,b.from),m=src.msgs.find(x=>x.id==b.id);if(!m)throw E(404,'Message introuvable');if(m.file&&!db.files[m.file.id])throw E(410,'Ce fichier a été supprimé');return addMsg(chatOf(u,b.to),u,m.text,{fwd:1,fileObj:m.file||null})},
+'POST /api/forward':async(b,u)=>{const src=chatOf(u,b.from),m=src.msgs.find(x=>x.id==b.id);if(!m)throw E(404,'Message introuvable');if(m.once||m.sys)throw E(400,'Impossible de transférer ce message');if(m.file&&!db.files[m.file.id])throw E(410,'Ce fichier a été supprimé');return addMsg(chatOf(u,b.to),u,m.text,{fwd:1,fileObj:m.file||null,sticker:m.stk,gif:m.gif,tr:m.tr})},
 'POST /api/group/update':async(b,u)=>{const c=chatOf(u,b.chat);if(!c.g)throw E(400,"Ce n'est pas un groupe");c.admins=c.admins||[c.members[0]];const old=[...c.members];
   if(b.leave){c.members=c.members.filter(p=>p!=u);c.admins=c.admins.filter(p=>p!=u);if(c.members.length&&!c.admins.length)c.admins=[c.members[0]];if(!c.members.length)wipeChat(c)}
   else{if(!c.admins.includes(u))throw E(403,'Réservé aux administrateurs');
@@ -320,6 +320,7 @@ const R={
 'POST /api/status/view':async(b,u)=>{const s=db.statuses.find(x=>x.id==b.id),bl=x=>((db.users[x]||{}).blocked||[]);if(!s||s.ts<=Date.now()-864e5)throw E(404,'Statut introuvable');if(s.from!=u){if(!isContact(s.from,u)||bl(s.from).includes(u)||bl(u).includes(s.from))throw E(404,'Statut introuvable');s.v=s.v||[];if(!s.v.includes(u)){s.v.push(u);save();push(s.from,'sync',{})}}return{ok:1}},
 'POST /api/status/del':async(b,u)=>{const i=db.statuses.findIndex(x=>x.id==b.id&&x.from==u);if(i<0)throw E(404,'Statut introuvable');const st=db.statuses.splice(i,1)[0];if(st.file)rmFile(st.file.id);save();return{ok:1}},
 };
+let EXT;try{EXT=require('./ext/messaging')({db,E,push,save,crypto,chatOf,rate,store,sniff,dropFile,addMsg,ENV:process.env,PROD,QUOTA});Object.assign(R,EXT.routes)}catch(e){console.error('[messagerie] extensions désactivées :',e.message);EXT={decorate(){},purge(){},onceOK:()=>false,gifPreview(){throw E(503,'Indisponible')},expired:()=>false}}
 const T={'.html':'text/html;charset=utf-8','.js':'text/javascript','.json':'application/json','.svg':'image/svg+xml','.png':'image/png'};
 const server=http.createServer(async(req,res)=>{
   const url=new URL(req.url,'http://x'),key=req.method+' '+url.pathname;
@@ -331,9 +332,10 @@ const server=http.createServer(async(req,res)=>{
   if(url.pathname.startsWith('/api/')){
     try{
       let tok=(req.headers.authorization||'').slice(7);
-      if(!tok&&(url.pathname.startsWith('/api/file/')||url.pathname=='/api/events'))tok=mtIndex.get(url.searchParams.get('mt')||'')||'';
+      if(!tok&&(url.pathname.startsWith('/api/file/')||url.pathname=='/api/events'||url.pathname=='/api/gif/preview'))tok=mtIndex.get(url.searchParams.get('mt')||'')||'';
       const u=authUser(tok);req.tok=tok;
       if(url.pathname.startsWith('/api/file/'))return await serveFile(req,res,url,u);
+      if(url.pathname=='/api/gif/preview')return await EXT.gifPreview(req,res,url,u);
       if(key=='POST /api/upload'){if(!u||!db.users[u])throw E(401,'auth');const out=await upload(req,url,u);res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify(out))}
       if(key=='GET /api/events'){
         if(!u||!db.users[u])throw E(401,'auth');
