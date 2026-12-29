@@ -12,6 +12,40 @@
 <meta property="og:title" content="Bulle – Messagerie et appels audio vidéo">
 <meta property="og:description" content="Discutez, partagez des photos et vidéos et passez des appels avec Bulle.">
 <meta property="og:url" content="https://bullebulle-messagerie-2026.onrender.com/">
+<meta property="og:image" content="https://bullebulle-messagerie-2026.onrender.com/icon-512.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="512">
+<meta property="og:image:height" content="512">
+<meta property="og:image:alt" content="Logo de Bulle, application de messagerie">
+<meta property="og:site_name" content="Bulle">
+<meta property="og:locale" content="fr_FR">
+<meta name="application-name" content="Bulle">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Bulle – Messagerie instantanée et appels">
+<meta name="twitter:description" content="Discutez en privé et en groupe, partagez des photos et passez des appels audio et vidéo avec Bulle.">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "name": "Bulle",
+      "url": "https://bullebulle-messagerie-2026.onrender.com/",
+      "inLanguage": "fr"
+    },
+    {
+      "@type": "SoftwareApplication",
+      "name": "Bulle",
+      "applicationCategory": "SocialNetworkingApplication",
+      "operatingSystem": "Web",
+      "description": "Bulle est une application de messagerie permettant les messages privés et en groupe, les appels audio et vidéo, le partage de photos, de vidéos et les communautés.",
+      "url": "https://bullebulle-messagerie-2026.onrender.com/",
+      "image": "https://bullebulle-messagerie-2026.onrender.com/icon-512.png",
+      "inLanguage": "fr"
+    }
+  ]
+}
+</script>
 
 <style>
 :root{--p:#1d6fe8;--pd:#1257c2;--pl:#dbe9ff;--bg:#fff;--bg2:#f2f6fc;--t:#111b2e;--t2:#64748b;--out:#d4e4ff;--in:#fff;--line:#e5ebf3}
@@ -63,9 +97,37 @@ input{font:inherit;color:inherit}
 .top{padding:10px 8px;gap:6px}.top button{min-width:44px;min-height:44px;display:grid;place-items:center}
 .bar input{min-width:0}.chip{padding:0 11px;min-height:40px;display:inline-flex;align-items:center}#s-me .btn{min-height:44px}.bar{gap:4px}.bar button,.send{flex:none;min-width:44px;min-height:44px}
 .tabs button{min-height:46px}.sheet>button{min-height:48px}.emo button{min-width:44px;min-height:44px}
+
+.landing-inner{width:100%;max-width:520px;margin:auto;padding:32px 24px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:20px}
+.landing .logo{margin-bottom:4px}
+.landing h1{font-size:34px;line-height:1.15;color:var(--t)}
+.landing .lead{font-size:17px;line-height:1.6;color:var(--t2);max-width:420px}
+.landing-features{display:grid;grid-template-columns:1fr 1fr;gap:12px;width:100%;margin:8px 0}
+.landing-feature{padding:16px 10px;background:var(--bg2);border:1px solid var(--line);border-radius:14px}
+.landing-feature strong{display:block;margin-bottom:5px;color:var(--p);font-size:16px}
+.landing-feature span{font-size:13px;color:var(--t2)}
+.landing .btn{margin-top:4px}
+.landing-note{font-size:12px;color:var(--t2)}
 </style></head><body>
 
-<div class="scr auth on" id="s-reg"><div class="logo">💬</div><h1>Bienvenue sur Bulle</h1>
+
+<div class="scr landing" id="s-landing">
+  <div class="landing-inner">
+    <div class="logo">💬</div>
+    <h1>Bienvenue sur Bulle</h1>
+    <p class="lead">La messagerie qui vous rapproche. Échangez, partagez et restez en contact avec les personnes qui comptent.</p>
+    <div class="landing-features">
+      <div class="landing-feature"><strong>💬 Messages</strong><span>Discutez en privé et en groupe.</span></div>
+      <div class="landing-feature"><strong>📞 Appels</strong><span>Communiquez en audio et vidéo.</span></div>
+      <div class="landing-feature"><strong>📷 Partage</strong><span>Envoyez photos, vidéos et vocaux.</span></div>
+      <div class="landing-feature"><strong>👥 Communautés</strong><span>Retrouvez vos groupes et vos proches.</span></div>
+    </div>
+    <button class="btn" onclick="show('s-reg')">S’inscrire</button>
+    <p class="landing-note">Simplement, restez connectés avec Bulle.</p>
+  </div>
+</div>
+
+<div class="scr auth" id="s-reg"><div class="logo">💬</div><h1>Bienvenue sur Bulle</h1>
 <p class="hint">Entrez votre adresse e-mail pour créer votre compte ou vous connecter.</p>
 <input id="ph" type="email" autocomplete="email" placeholder="vous@exemple.com"><button class="btn" onclick="sendCode()">Suivant</button>
 <p class="hint">En continuant, vous acceptez les conditions d'utilisation.</p></div>
@@ -330,6 +392,6 @@ else if(d.type=='end')cleanup()}
 function endCall(){if(cl&&cl.id)api('call',{type:cl.inc&&!pc?'reject':'end',callId:cl.id}).catch(()=>{});cleanup()}
 function cleanup(){ring(0);cl&&cl.iv&&clearInterval(cl.iv);clearTimeout(rT);pc&&pc.close();ls&&ls.getTracks().forEach(t=>t.stop());pc=ls=cl=null;$('rv').srcObject=null;$('s-call').style.display='none';api('state').then(r=>{S.calls=r.calls;if(tb==3)draw()}).catch(()=>{})}
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
-addEventListener('load',()=>{S.tok?boot():show('s-reg')});
+addEventListener('load',()=>{S.tok?boot():show('s-landing')});
 </script>
 <script src="ext-messaging.js"></script></body></html>
