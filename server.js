@@ -321,7 +321,7 @@ const R={
 'POST /api/status/del':async(b,u)=>{const i=db.statuses.findIndex(x=>x.id==b.id&&x.from==u);if(i<0)throw E(404,'Statut introuvable');const st=db.statuses.splice(i,1)[0];if(st.file)rmFile(st.file.id);save();return{ok:1}},
 };
 let EXT;try{EXT=require('./ext/messaging')({db,E,push,save,crypto,chatOf,rate,store,sniff,dropFile,addMsg,ENV:process.env,PROD,QUOTA});Object.assign(R,EXT.routes)}catch(e){console.error('[messagerie] extensions désactivées :',e.message);EXT={decorate(){},purge(){},onceOK:()=>false,gifPreview(){throw E(503,'Indisponible')},expired:()=>false}}
-const T={'.html':'text/html;charset=utf-8','.js':'text/javascript','.json':'application/json','.svg':'image/svg+xml','.png':'image/png'};
+const T={'.html':'text/html;charset=utf-8','.js':'text/javascript','.json':'application/json','.svg':'image/svg+xml','.txt':'text/plain;charset=utf-8','.xml':'application/xml;charset=utf-8','.png':'image/png'};
 const server=http.createServer(async(req,res)=>{
   const url=new URL(req.url,'http://x'),key=req.method+' '+url.pathname;
   res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('X-Frame-Options','DENY');res.setHeader('Referrer-Policy','no-referrer');
